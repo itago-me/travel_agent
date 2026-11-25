@@ -126,3 +126,42 @@ def test_token_from_environment_is_honoured(tmp_path, monkeypatch):
         ).status_code
         == 200
     )
+
+
+def test_openapi_declares_bearer_as_a_security_scheme(tmp_path, monkeypatch):
+    """token 必须以 securityScheme 暴露，而不是普通 header 参数。
+
+    早先的写法是 ``Header(default=None)``，OpenAPI 里它变成
+    ``anyOf: [string, null]`` 的普通参数——Swagger UI 渲染得出输入框却发不出
+    值，填了 token 仍然 401，而且 curl 预览里没有 Authorization 头。改成
+    ``HTTPBearer`` 之后才有 ``securitySchemes``，Swagger 才会出现 Authorize
+    按钮并自动拼前缀。
+    """
+    for provider in ("HOTEL", "TRANSPORT", "ATTRACTION"):
+        monkeypatch.setenv(f"TRAVEL_AGENT_{provider}_PROVIDER", "sqlite")
+    spec = create_app(tmp_path / "spec.db", api_token=TOKEN).openapi()
+
+    assert spec["components"]["securitySchemes"]["HTTPBearer"] == {
+        "type": "http",
+        "scheme": "bearer",
+    }
+
+    operation = spec["paths"]["/consultations/{consultation_id}/itineraries"]["get"]
+    assert operation["security"] == [{"HTTPBearer": []}]
+    # 认证不该再以普通参数的形式出现
+    assert [p["name"] for p in operation["parameters"]] == ["consultation_id"]
+
+
+def test_bearer_prefix_is_required_and_exact(secured):
+    """``HTTPBearer`` 会拆出 scheme 与令牌，所以裸 token 不算通过。"""
+    create = secured.post(
+        "/consultations",
+        json={"consultant_id": "c1", "customer_name": "张三", "message": "去杭州"},
+        headers={"Authorization": f"Bearer {TOKEN}"},
+    )
+    url = f"/consultations/{create.json()['consultation_id']}/itineraries"
+
+    assert secured.get(url, headers={"Authorization": f"Bearer {TOKEN}"}).status_code == 200
+    assert secured.get(url, headers={"Authorization": TOKEN}).status_code == 401
+    assert secured.get(url, headers={"Authorization": "Bearer wrong"}).status_code == 401
+    assert secured.get(url, headers={"Authorization": "Basic abc"}).status_code == 401

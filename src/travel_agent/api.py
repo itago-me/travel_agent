@@ -19,8 +19,9 @@ import secrets
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 
 from .application import create_consultation_service
@@ -69,13 +70,27 @@ def create_app(database_path: str | Path, api_token: str | None = None) -> FastA
     token = _resolve_api_token(api_token)
     app = FastAPI(title="travel-agent", version="6.4")
 
-    def require_token(authorization: str | None = Header(default=None)) -> None:
+    # 用 HTTPBearer 而不是 ``Header(default=None)``。后者会把 token 声明成一个
+    # 可空的普通 header 参数（OpenAPI 里是 ``anyOf: [string, null]``），Swagger
+    # UI 渲染得出输入框却发不出值——填了 token 依然是 401，且 curl 预览里根本
+    # 没有 Authorization 头。
+    #
+    # ``auto_error=False``：缺头/格式错时返回 None 交给我们处理，这样错误响应
+    # 的文案与 ``WWW-Authenticate`` 头保持不变（默认的 auto_error=True 会抛
+    # FastAPI 自己的 "Not authenticated"）。
+    bearer = HTTPBearer(auto_error=False)
+
+    def require_token(
+        credential: HTTPAuthorizationCredentials | None = Depends(bearer),
+    ) -> None:
         """Reject a request that does not carry the expected bearer token."""
         if token is None:
             return
-        expected = f"Bearer {token}"
+        # HTTPBearer 已经解析出 scheme 与 credentials，这里只比令牌本身。
         # 常量时间比较：普通 != 会按字节短路，泄露 token 前缀。
-        if authorization is None or not secrets.compare_digest(authorization, expected):
+        if credential is None or not secrets.compare_digest(
+            credential.credentials, token
+        ):
             raise HTTPException(
                 status_code=401,
                 detail="missing or invalid bearer token",
