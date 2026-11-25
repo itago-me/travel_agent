@@ -35,13 +35,10 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .domain import (
-    ApprovalDecision,
-    ApprovalRequest,
     AuditEvent,
     Consultation,
     CustomerPreference,
     Message,
-    MockBooking,
 )
 
 
@@ -120,62 +117,6 @@ class RepositoryProtocol(Protocol):
     def delete_customer_preference(
         self, customer_id: str, preference_key: str
     ) -> bool: ...
-
-    # --- 审批 ---------------------------------------------------------------
-
-    def create_approval_request(
-        self,
-        consultation_id: str,
-        thread_id: str,
-        tool_name: str,
-        tool_arguments: dict[str, Any],
-        *,
-        requested_by: str,
-        risk_level: str = "SENSITIVE",
-        expires_at: str | None = None,
-        interrupt_id: str | None = None,
-        action_index: int | None = None,
-    ) -> ApprovalRequest: ...
-
-    def get_approval_request(self, approval_id: str) -> ApprovalRequest: ...
-
-    def list_approval_requests(self, consultation_id: str) -> list[ApprovalRequest]: ...
-
-    def list_pending_approval_requests(
-        self, consultation_id: str
-    ) -> list[ApprovalRequest]: ...
-
-    def decide_approval_request(
-        self,
-        approval_id: str,
-        decision: ApprovalDecision,
-        *,
-        decided_by: str,
-        reason: str | None = None,
-        edited_arguments: dict[str, Any] | None = None,
-    ) -> ApprovalRequest: ...
-
-    # --- 预订 ---------------------------------------------------------------
-
-    def create_mock_booking(
-        self,
-        consultation_id: str,
-        itinerary_version_id: str,
-        *,
-        total_amount: float,
-        idempotency_key: str,
-    ) -> MockBooking: ...
-
-    def cancel_mock_booking(
-        self,
-        consultation_id: str,
-        booking_id: str,
-        *,
-        reason: str,
-        idempotency_key: str,
-    ) -> MockBooking: ...
-
-    def list_mock_bookings(self, consultation_id: str) -> list[MockBooking]: ...
 
     # --- 方案版本 -----------------------------------------------------------
 

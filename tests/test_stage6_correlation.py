@@ -183,24 +183,3 @@ def test_chat_turn_groups_its_events(monkeypatch, tmp_path):
         assert "AGENT_CHAT_COMPLETED" in group
 
 
-def test_decide_approval_carries_its_own_turn_id(tmp_path):
-    """approve 是独立命令：它的审计事件不应混进 chat 的轮次。"""
-    service, consultation = make(tmp_path)
-    approval = service.repository.create_approval_request(
-        consultation.id,
-        consultation.thread_id,
-        "create_mock_booking",
-        {"consultation_id": consultation.id},
-        requested_by="agent",
-        interrupt_id="i1",
-        action_index=0,
-    )
-
-    service.decide_approval(approval.id, "APPROVE", decided_by="c1", resume=False)
-
-    decided = [
-        event
-        for event in events(service, consultation.id)
-        if event.event_type == "APPROVAL_DECIDED"
-    ]
-    assert decided[0].details.get("turn_id"), "决定事件必须带轮次 id"

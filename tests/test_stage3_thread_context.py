@@ -151,10 +151,8 @@ def test_chat_builds_travel_tools_and_explicitly_injects_them_into_agent(
     assert captured["provider_settings"].transport == "flyai"
     assert captured["provider_settings"].attraction == "flyai"
     assert captured["agent_database"] == repository.database_path
-    assert captured["agent_tools"][:3] == tools
-    assert {tool.name for tool in captured["agent_tools"][3:]} == {
-        "create_mock_booking", "cancel_mock_booking"
-    }
+    # 阶段 11 之后只有查询工具，不再附加下单工具
+    assert captured["agent_tools"] == tools
 
 
 def test_tool_history_status_detects_pending_and_invalid_sequences():

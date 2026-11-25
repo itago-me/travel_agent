@@ -179,14 +179,9 @@ def _collect_observation(
         "audit_event_count": len(events),
         "tool_call_count": len(tool_names),
         "tool_names": tool_names,
-        "approval_count": len(
-            [
-                event
-                for event in events
-                if event.event_type == "AGENT_WAITING_FOR_APPROVAL"
-            ]
-        ),
-        "booking_count": event_types.count("BOOKING_CREATED"),
+        # 阶段 11 移除了审批与虚拟订单，"这轮有没有产出定稿方案"由
+        # ITINERARY_SELECTED 记录——它现在就是定稿动作本身。
+        "finalized_count": event_types.count("ITINERARY_SELECTED"),
         # 治理停止的原因：用于区分"模型做得不好"和"被预算/步数/超时拦下"。
         "tool_budget_exceeded": "TURN_STOPPED_BY_BUDGET" in event_types,
         "step_limit_exceeded": "TURN_STOPPED_BY_STEP_LIMIT" in event_types,

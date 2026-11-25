@@ -197,33 +197,4 @@ def test_migration_adds_the_table_to_an_existing_database(tmp_path):
 # --- turn 嵌套 -------------------------------------------------------------
 
 
-def test_resume_keeps_the_caller_turn(service, monkeypatch):
-    """decide_approval 触发 resume 时必须复用同一个 turn，否则一条批准裂成两条链。"""
-    consultation = service.create_consultation("c1", "张三", "去杭州")
-    seen = []
 
-    original = service._resume_inner
-
-    def spy(consultation_id):
-        from travel_agent.correlation import current_turn_id
-
-        seen.append(current_turn_id())
-        return original(consultation_id)
-
-    monkeypatch.setattr(service, "_resume_inner", spy)
-
-    from travel_agent.correlation import turn_scope
-
-    with turn_scope() as outer:
-        service._resume_inner(consultation.id)
-
-    assert seen[0] == outer, "内部实现不应另开 turn"
-
-
-def test_public_resume_still_opens_its_own_turn(service):
-    """直接调 resume 的调用方仍然拿到独立的 turn（它们本来就是独立的一次操作）。"""
-    consultation = service.create_consultation("c1", "张三", "去杭州")
-    # 没有未决审批，走的是尽早返回分支，只要不抛异常即可
-    result = service.resume_approved_consultation(consultation.id)
-
-    assert result["status"] == "APPROVAL_COMPLETED"

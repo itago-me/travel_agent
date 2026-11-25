@@ -22,10 +22,7 @@ from __future__ import annotations
 import pytest
 
 from travel_agent.domain import (
-    ApprovalDecision,
-    ApprovalStatus,
     AuditEvent,
-    BookingStatus,
     Consultation,
     Message,
     utc_now,
@@ -232,96 +229,9 @@ def test_select_itinerary_version(repository):
     assert selected["version_id"] == version_id
 
 
-def test_booking_requires_selected_version(repository):
-    entity = _consultation()
-    repository.create_consultation(entity)
-    version_id, _ = repository.save_itinerary_version(
-        entity.id, {"budget": {"total": 1000.0}}, [], {}
-    )
-
-    with pytest.raises(ValueError, match="must be selected"):
-        repository.create_mock_booking(
-            entity.id, version_id, total_amount=1000.0, idempotency_key="k1"
-        )
 
 
-def test_booking_roundtrip_and_idempotency(repository):
-    entity = _consultation()
-    repository.create_consultation(entity)
-    version_id, _ = repository.save_itinerary_version(
-        entity.id, {"budget": {"total": 1000.0}}, [], {}
-    )
-    repository.select_itinerary_version(entity.id, version_id)
 
-    booking = repository.create_mock_booking(
-        entity.id, version_id, total_amount=1000.0, idempotency_key="k1"
-    )
-    replay = repository.create_mock_booking(
-        entity.id, version_id, total_amount=1000.0, idempotency_key="k1"
-    )
-
-    assert booking.id == replay.id
-    assert booking.status == BookingStatus.CREATED
-    assert float(booking.total_amount) == pytest.approx(1000.0)
-    assert len(repository.list_mock_bookings(entity.id)) == 1
-
-
-def test_booking_cancellation(repository):
-    entity = _consultation()
-    repository.create_consultation(entity)
-    version_id, _ = repository.save_itinerary_version(
-        entity.id, {"budget": {"total": 1000.0}}, [], {}
-    )
-    repository.select_itinerary_version(entity.id, version_id)
-    booking = repository.create_mock_booking(
-        entity.id, version_id, total_amount=1000.0, idempotency_key="k1"
-    )
-
-    cancelled = repository.cancel_mock_booking(
-        entity.id, booking.id, reason="客户改期", idempotency_key="cancel-1"
-    )
-
-    assert cancelled.status == BookingStatus.CANCELLED
-    assert cancelled.cancellation_reason == "客户改期"
-
-
-def test_approval_decision_roundtrip(repository):
-    entity = _consultation()
-    repository.create_consultation(entity)
-    approval = repository.create_approval_request(
-        entity.id,
-        entity.thread_id,
-        "create_mock_booking",
-        {"total_amount": 100},
-        requested_by="agent",
-    )
-
-    assert approval.status == ApprovalStatus.PENDING
-    assert len(repository.list_pending_approval_requests(entity.id)) == 1
-
-    decided = repository.decide_approval_request(
-        approval.id, ApprovalDecision.APPROVE, decided_by="顾问李四"
-    )
-
-    assert decided.status == ApprovalStatus.APPROVED
-    assert decided.decided_by == "顾问李四"
-    assert repository.list_pending_approval_requests(entity.id) == []
-
-
-def test_deciding_twice_is_rejected(repository):
-    entity = _consultation()
-    repository.create_consultation(entity)
-    approval = repository.create_approval_request(
-        entity.id, entity.thread_id, "create_mock_booking", {}, requested_by="agent"
-    )
-    repository.decide_approval_request(
-        approval.id, ApprovalDecision.APPROVE, decided_by="顾问"
-    )
-
-    with pytest.raises(ValueError, match="already decided"):
-        repository.decide_approval_request(
-            approval.id, ApprovalDecision.REJECT, decided_by="顾问", reason="反悔"
-        )
 
 
 def test_usage_and_metrics_aggregate_the_audit_trail(repository):

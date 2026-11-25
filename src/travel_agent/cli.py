@@ -24,8 +24,6 @@ def build_parser() -> argparse.ArgumentParser:
     status = subparsers.add_parser("status")
     status.add_argument("consultation_id")
 
-    subparsers.add_parser("sensitive-tools")
-
     parser.add_argument(
         "--log-level",
         choices=("debug", "info", "warning", "error"),
@@ -51,32 +49,6 @@ def build_parser() -> argparse.ArgumentParser:
         default=1,
         help="run the suite N times to measure stability, not just one sample",
     )
-
-    pending = subparsers.add_parser("pending")
-    pending.add_argument("consultation_id")
-
-    approve = subparsers.add_parser("approve")
-    approve.add_argument("approval_id")
-    approve.add_argument("--decided-by", required=True)
-    approve.add_argument("--reason")
-    approve.add_argument(
-        "--edit-json",
-        help="编辑后的工具参数 JSON；提供时将批准并附带修改后的参数",
-    )
-    approve.add_argument(
-        "--no-resume",
-        action="store_true",
-        help="只记录决定，不继续执行被暂停的线程",
-    )
-
-    reject = subparsers.add_parser("reject")
-    reject.add_argument("approval_id")
-    reject.add_argument("--decided-by", required=True)
-    reject.add_argument("--reason", required=True)
-    reject.add_argument("--no-resume", action="store_true")
-
-    resume_approval = subparsers.add_parser("resume-approval")
-    resume_approval.add_argument("consultation_id")
 
     chat = subparsers.add_parser("chat")
     chat.add_argument("consultation_id")
@@ -383,28 +355,6 @@ def main(argv: list[str] | None = None) -> int:
         Path(args.database),
         Path(args.checkpoint_database) if args.checkpoint_database else None,
     )
-    if args.command == "sensitive-tools":
-        from .langchain_tools import create_sensitive_booking_tools
-
-        tools = create_sensitive_booking_tools(Path(args.database))
-        print(
-            json.dumps(
-                [
-                    {
-                        "name": tool.name,
-                        "description": tool.description,
-                        "permission": tool.metadata["permission"],
-                        "requires_human_approval": tool.metadata[
-                            "requires_human_approval"
-                        ],
-                        "input_schema": tool.args_schema.model_json_schema(),
-                    }
-                    for tool in tools
-                ],
-                ensure_ascii=False,
-            )
-        )
-        return 0
     if args.command == "start":
         consultation = service.create_consultation(
             args.consultant_id,
@@ -421,70 +371,6 @@ def main(argv: list[str] | None = None) -> int:
                 }
             )
         )
-        return 0
-    if args.command == "pending":
-        try:
-            approvals = service.list_pending_approvals(args.consultation_id)
-        except KeyError:
-            return _fail(parser, f"咨询不存在: {args.consultation_id}")
-        print(
-            json.dumps(
-                {
-                    "consultation_id": args.consultation_id,
-                    "status": "WAITING_FOR_APPROVAL"
-                    if approvals
-                    else "NO_PENDING_APPROVAL",
-                    "approval_requests": [approval.as_dict() for approval in approvals],
-                },
-                ensure_ascii=False,
-            )
-        )
-        return 0
-    if args.command == "approve":
-        edited_arguments = None
-        if args.edit_json is not None:
-            try:
-                edited_arguments = json.loads(args.edit_json)
-            except json.JSONDecodeError:
-                parser.error("--edit-json 必须是有效 JSON 对象")
-            if not isinstance(edited_arguments, dict):
-                parser.error("--edit-json 必须是 JSON 对象")
-        decision = "EDIT" if edited_arguments is not None else "APPROVE"
-        try:
-            result = service.decide_approval(
-                args.approval_id,
-                decision,
-                decided_by=args.decided_by,
-                reason=args.reason,
-                edited_arguments=edited_arguments,
-                resume=not args.no_resume,
-            )
-        except KeyError:
-            return _fail(parser, f"审批请求不存在: {args.approval_id}")
-        except ValueError as error:
-            return _fail(parser, str(error))
-        print(json.dumps(result, ensure_ascii=False))
-        return 0
-    if args.command == "reject":
-        try:
-            result = service.reject_approval(
-                args.approval_id,
-                decided_by=args.decided_by,
-                reason=args.reason,
-                resume=not args.no_resume,
-            )
-        except KeyError:
-            return _fail(parser, f"审批请求不存在: {args.approval_id}")
-        except ValueError as error:
-            return _fail(parser, str(error))
-        print(json.dumps(result, ensure_ascii=False))
-        return 0
-    if args.command == "resume-approval":
-        try:
-            result = service.resume_approved_consultation(args.consultation_id)
-        except KeyError:
-            return _fail(parser, f"咨询不存在: {args.consultation_id}")
-        print(json.dumps(result, ensure_ascii=False))
         return 0
     if args.command == "preferences":
         preferences = service.list_customer_preferences(args.customer_id)
@@ -565,12 +451,6 @@ def main(argv: list[str] | None = None) -> int:
                 "customer_id": consultation.customer_id,
                 "customer_name": consultation.customer_name,
                 "status": consultation.status,
-                "approval_requests": [
-                    approval.as_dict()
-                    for approval in service.repository.list_pending_approval_requests(
-                        consultation.id
-                    )
-                ],
                 "messages": [message.as_dict() for message in consultation.messages],
                 "trip_requirements": consultation.trip_requirements,
             },

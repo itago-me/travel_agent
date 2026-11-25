@@ -183,7 +183,7 @@ def _render_itinerary_versions(memory: TravelMemoryContext) -> str:
     """
     if not memory.itinerary_versions:
         return ""
-    lines = ["\n可选方案版本（供 create_mock_booking 使用，务必使用这里的 id）："]
+    lines = ["\n可选方案版本（引用时务必使用这里的 id）："]
     for version in memory.itinerary_versions:
         payload = version.get("payload") or {}
         budget = payload.get("budget") or {}
@@ -197,11 +197,11 @@ def _render_itinerary_versions(memory: TravelMemoryContext) -> str:
     if memory.selected_itinerary_version_id:
         lines.append(
             "已知当前选定版本 id=" + str(memory.selected_itinerary_version_id) + "。"
-            "create_mock_booking 只能使用已选定的版本，否则会被拒绝。"
+            "引用方案时只能使用上面列出的 id。"
         )
     else:
         lines.append(
-            "当前没有任何已选定版本。create_mock_booking 会失败，"
+            "当前没有任何已选定版本。"
             "必须先由顾问执行 select-itinerary 选定一个版本。"
         )
     return "\n".join(lines)

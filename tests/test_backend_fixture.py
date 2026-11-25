@@ -114,8 +114,6 @@ def test_schema_contains_every_migrated_table(postgres_connection):
         "itinerary_versions",
         "provider_requests",
         "customer_preferences",
-        "approval_requests",
-        "mock_bookings",
     } <= tables
 
 

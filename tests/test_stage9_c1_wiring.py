@@ -18,7 +18,6 @@ from uuid import uuid4
 import pytest
 
 from travel_agent.application import create_consultation_service
-from travel_agent.langchain_tools import create_sensitive_booking_tools
 from travel_agent.postgres_repository import PostgresRepository, plain_dsn
 from travel_agent.repository import SQLiteRepository
 from conftest import postgres_url
@@ -84,10 +83,6 @@ def test_unknown_backend_is_rejected(tmp_path, monkeypatch):
         create_consultation_service(tmp_path / "travel.db")
 
 
-def test_booking_tools_require_database_or_repository():
-    with pytest.raises(ValueError, match="database 或 repository"):
-        create_sensitive_booking_tools()
-
 
 def test_plain_dsn_strips_the_sqlalchemy_driver():
     assert plain_dsn("postgresql+psycopg://u:p@h/db") == "postgresql://u:p@h/db"
@@ -125,39 +120,6 @@ def test_business_writes_land_in_postgres(pg_repo, tmp_path):
     # 直接从 Postgres 读，确认不是缓存
     assert pg_repo.get_consultation(created.id).messages[-1].content == "预算 5000"
 
-
-def test_booking_tool_writes_through_the_given_repository(pg_repo, tmp_path):
-    """预订工具用传入的仓储，而不是按路径自建 SQLite。
-
-    这条防的正是「订单落 SQLite、会话落 Postgres」的分裂。
-    """
-    from travel_agent.service import ConsultationService
-
-    service = ConsultationService(pg_repo, agent_database=tmp_path / "tools.db")
-    created = service.create_consultation(
-        consultant_id="c1", customer_name="王五", initial_message="想去西安"
-    )
-    version_id, _ = pg_repo.save_itinerary_version(
-        created.id, {"budget": {"total": 1000.0}}, [], {}
-    )
-    pg_repo.select_itinerary_version(created.id, version_id)
-
-    tools = {tool.name: tool for tool in create_sensitive_booking_tools(repository=pg_repo)}
-    booking_tool = tools["create_mock_booking"]
-    result = asyncio.run(
-        booking_tool.ainvoke(
-            {
-                "consultation_id": created.id,
-                "itinerary_version_id": version_id,
-                "total_amount": 1000.0,
-                "idempotency_key": "book-1",
-            }
-        )
-    )
-
-    assert result["status"] == "CREATED"
-    # 订单真的在 Postgres 里
-    assert len(pg_repo.list_mock_bookings(created.id)) == 1
 
 
 def test_governance_counts_tool_calls_from_the_same_database(pg_repo, tmp_path):

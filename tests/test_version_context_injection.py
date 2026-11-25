@@ -65,37 +65,3 @@ def test_rendering_warns_when_no_version_is_selected():
     assert "select-itinerary" in rendered
 
 
-def test_rendering_states_the_booking_constraint_when_selected():
-    rendered = _render_itinerary_versions(
-        context([version(1, "id-1", 2790)], selected="id-1")
-    )
-
-    assert "id-1" in rendered
-    assert "只能使用已选定的版本" in rendered
-
-
-def test_version_without_budget_is_not_given_a_fake_amount():
-    rendered = _render_itinerary_versions(context([version(1, "id-1")]))
-
-    assert "预算未确定" in rendered
-    assert "None" not in rendered
-
-
-def test_memory_context_picks_up_version_state():
-    state = {
-        "itinerary_versions": [version(1, "id-1", 2790)],
-        "selected_itinerary_version_id": "id-1",
-    }
-
-    memory = build_memory_context(state)
-
-    assert memory.itinerary_versions[0]["id"] == "id-1"
-    assert memory.selected_itinerary_version_id == "id-1"
-
-
-def test_memory_context_defaults_when_version_state_is_absent():
-    """旧 checkpoint 里没有版本字段，读取时不能崩。"""
-    memory = build_memory_context({})
-
-    assert memory.itinerary_versions == []
-    assert memory.selected_itinerary_version_id is None

@@ -12,22 +12,16 @@ from langchain_core.messages import RemoveMessage
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.errors import GraphRecursionError
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
-from langgraph.types import Command
-from pydantic import ValidationError
 
 from .agent import AgentSettings, create_agent_app, load_agent_settings
-from .booking import CancelMockBookingRequest, CreateMockBookingRequest
 from .correlation import correlated
 from .domain import (
-    ApprovalDecision,
-    ApprovalRequest,
-    ApprovalStatus,
     AuditEvent,
     Consultation,
     CustomerPreference,
     Message,
 )
-from .langchain_tools import create_sensitive_booking_tools, create_travel_tools
+from .langchain_tools import create_travel_tools
 from .logging_utils import configure_logging, log_context, summarize
 from .persistent import PersistentLoopRunner
 from .postgres_repository import plain_dsn
@@ -40,7 +34,6 @@ from .tracing import TurnTraceCallback
 # The graph is only allowed to stop on these two high-risk actions. The set is
 # duplicated from the middleware configuration on purpose: the service must not
 # resume a pause it does not understand.
-HITL_TOOL_NAMES = ("create_mock_booking", "cancel_mock_booking")
 
 
 def _elapsed_ms(started: float) -> int:
@@ -506,46 +499,6 @@ class ConsultationService:
     def delete_customer_preference(self, customer_id: str, preference_key: str) -> bool:
         return self.repository.delete_customer_preference(customer_id, preference_key)
 
-    def get_pending_approval_result(
-        self, consultation_id: str
-    ) -> dict[str, Any] | None:
-        consultation = self.get_consultation(consultation_id)
-        if self.checkpoint_path.exists():
-
-            async def read_interrupts():
-                async with self._checkpointer() as checkpointer:
-                    checkpoint = await checkpointer.aget_tuple(
-                        {"configurable": {"thread_id": consultation.thread_id}}
-                    )
-                    return [
-                        graph_interrupt
-                        for _, channel, values in (
-                            checkpoint.pending_writes if checkpoint else []
-                        )
-                        # Persisted interrupt channel used by the SQLite saver.
-                        if channel == "__interrupt__"
-                        for graph_interrupt in values
-                    ]
-
-            # Inspect persisted interrupts without constructing or calling a model.
-            # Always reconcile the whole batch, even if some approvals already exist.
-            interrupts = _persistent_runner().run_coro(read_interrupts())
-            if interrupts:
-                approvals = self._record_approval_interrupts(
-                    consultation, {"__interrupt__": interrupts}
-                )
-                return self._waiting_for_approval_result(
-                    consultation, approvals, messages=[]
-                )
-        approvals = self.repository.list_pending_approval_requests(consultation_id)
-        if not approvals:
-            return None
-        if consultation.status != "WAITING_FOR_APPROVAL":
-            self.repository.update_consultation_status(
-                consultation_id, "WAITING_FOR_APPROVAL"
-            )
-        return self._waiting_for_approval_result(consultation, approvals, messages=[])
-
     def _itinerary_version_state(self, consultation_id: str) -> dict[str, Any]:
         """Current version list for the model.
 
@@ -572,17 +525,14 @@ class ConsultationService:
     def _build_agent_tools(self, provider_settings: ProviderSettings) -> list[Any]:
         """Build the exact tool set the production Agent is allowed to bind.
 
-        Query tools come from the configured provider bundle; the two sensitive
-        booking tools are always appended because ``HumanInTheLoopMiddleware``
-        refuses to let them execute without a human decision.
+        阶段 11 之后只剩查询工具：虚拟预订没有对外副作用，接真实预订又需要
+        供应商资质，所以这条链路整体移除。方案的"定稿"由顾问直接调用
+        ``select_itinerary`` 完成，不再经过审批中断。
         """
-        return [
-            *create_travel_tools(
-                self.agent_database,
-                provider_settings=provider_settings,
-            ),
-            *create_sensitive_booking_tools(repository=self.repository),
-        ]
+        return create_travel_tools(
+            self.agent_database,
+            provider_settings=provider_settings,
+        )
 
     @correlated
     def chat_consultation(
@@ -597,9 +547,6 @@ class ConsultationService:
     ) -> dict[str, Any]:
         """Run one real model/tool turn for a consultation."""
         consultation = self.get_consultation(consultation_id)
-        pending_result = self.get_pending_approval_result(consultation_id)
-        if pending_result is not None:
-            return pending_result
         loaded = load_agent_settings(env_file)
         with log_context(
             consultation_id=consultation_id, thread_id=consultation.thread_id
@@ -831,73 +778,6 @@ class ConsultationService:
             "messages": [],
         }
 
-    def _record_approval_interrupts(
-        self, consultation: Consultation, result: dict[str, Any]
-    ) -> list[ApprovalRequest]:
-        approvals = []
-        for graph_interrupt in result.get("__interrupt__", ()):
-            interrupt_id = getattr(graph_interrupt, "id", None)
-            payload = getattr(graph_interrupt, "value", None)
-            if not interrupt_id or not isinstance(payload, dict):
-                continue
-            for action_index, action in enumerate(payload.get("action_requests", [])):
-                if not isinstance(action, dict):
-                    continue
-                tool_name = action.get("name")
-                tool_arguments = action.get("args")
-                if not isinstance(tool_name, str) or not isinstance(
-                    tool_arguments, dict
-                ):
-                    continue
-                approvals.append(
-                    self.repository.create_approval_request(
-                        consultation.id,
-                        consultation.thread_id,
-                        tool_name,
-                        tool_arguments,
-                        requested_by="agent",
-                        interrupt_id=interrupt_id,
-                        action_index=action_index,
-                    )
-                )
-        if approvals and consultation.status != "WAITING_FOR_APPROVAL":
-            self.repository.update_consultation_status(
-                consultation.id, "WAITING_FOR_APPROVAL"
-            )
-            self.repository.add_audit_event(
-                AuditEvent(
-                    consultation_id=consultation.id,
-                    event_type="AGENT_WAITING_FOR_APPROVAL",
-                    details={
-                        "thread_id": consultation.thread_id,
-                        "approval_ids": [approval.id for approval in approvals],
-                        "tool_calls": [approval.tool_name for approval in approvals],
-                    },
-                )
-            )
-        return approvals
-
-    @staticmethod
-    def _waiting_for_approval_result(
-        consultation: Consultation,
-        approvals: list[ApprovalRequest],
-        *,
-        messages: list[Any],
-    ) -> dict[str, Any]:
-        return {
-            "consultation_id": consultation.id,
-            "thread_id": consultation.thread_id,
-            "status": "WAITING_FOR_APPROVAL",
-            "answer": "",
-            "tool_calls": [approval.tool_name for approval in approvals],
-            "approval_requests": [approval.as_dict() for approval in approvals],
-            "messages": [_message_as_dict(message) for message in messages],
-        }
-
-    # ------------------------------------------------------------------
-    # Human-in-the-loop decisions
-    # ------------------------------------------------------------------
-
     def _span_recorder(self, consultation_id: str) -> Callable[..., None]:
         """Bind the repository span writer to one consultation."""
 
@@ -956,316 +836,6 @@ class ConsultationService:
         self.get_consultation(consultation_id)
         return self.repository.consult_usage_totals(consultation_id)
 
-    def list_pending_approvals(self, consultation_id: str) -> list[ApprovalRequest]:
-        """Return the pending approvals a consultant still has to decide.
-
-        The consultation is loaded first so an unknown id fails loudly instead of
-        looking like a consultation with nothing to approve.
-        """
-        self.get_consultation(consultation_id)
-        return self.repository.list_pending_approval_requests(consultation_id)
-
-    @correlated
-    def decide_approval(
-        self,
-        approval_id: str,
-        decision: ApprovalDecision | str,
-        *,
-        decided_by: str,
-        reason: str | None = None,
-        edited_arguments: dict[str, Any] | None = None,
-        resume: bool = True,
-    ) -> dict[str, Any]:
-        """Record one human decision and, when the pause is complete, continue it.
-
-        A single interrupt may contain several actions (for example "cancel the old
-        booking, then create a new one"). ``HumanInTheLoopMiddleware`` refuses to
-        resume unless every action carries exactly one decision, so this method
-        only continues the graph once no PENDING approval remains for the pause.
-        """
-        approval = self.repository.get_approval_request(approval_id)
-        decision = ApprovalDecision(decision)
-        self._validate_decision(approval, decision, edited_arguments)
-        merged_arguments = (
-            self._merge_edited_arguments(approval, edited_arguments)
-            if decision is ApprovalDecision.EDIT and edited_arguments
-            else None
-        )
-        decided = self.repository.decide_approval_request(
-            approval_id,
-            decision,
-            decided_by=decided_by,
-            reason=reason,
-            edited_arguments=merged_arguments,
-        )
-        self.repository.add_audit_event(
-            AuditEvent(
-                consultation_id=approval.consultation_id,
-                event_type="APPROVAL_DECIDED",
-                details={
-                    "thread_id": approval.thread_id,
-                    "approval_id": decided.id,
-                    "interrupt_id": decided.interrupt_id,
-                    "action_index": decided.action_index,
-                    "tool_name": decided.tool_name,
-                    "decision": decision.value,
-                    "decided_by": decided_by,
-                    "reason": reason,
-                    "edited_arguments": merged_arguments,
-                },
-            )
-        )
-        if not resume:
-            return self._approval_progress_result(approval.consultation_id, decided)
-        # 直接走内部实现：决策和它触发的执行属于同一次操作，共用 turn_id。
-        return self._resume_inner(approval.consultation_id)
-
-    @correlated
-    def reject_approval(
-        self,
-        approval_id: str,
-        *,
-        decided_by: str,
-        reason: str,
-        resume: bool = True,
-    ) -> dict[str, Any]:
-        """Reject a sensitive action; the Agent keeps running and may replan."""
-        return self.decide_approval(
-            approval_id,
-            ApprovalDecision.REJECT,
-            decided_by=decided_by,
-            reason=reason,
-            resume=resume,
-        )
-
-    @staticmethod
-    def _validate_decision(
-        approval: ApprovalRequest,
-        decision: ApprovalDecision,
-        edited_arguments: dict[str, Any] | None,
-    ) -> None:
-        if approval.status is not ApprovalStatus.PENDING:
-            raise ValueError(
-                f"Approval request already decided: {approval.status.value}"
-            )
-        if approval.tool_name not in HITL_TOOL_NAMES:
-            raise ValueError(
-                f"Approval request is not a HITL action: {approval.tool_name}"
-            )
-        if decision is ApprovalDecision.EDIT:
-            if not edited_arguments:
-                raise ValueError("edited_arguments must not be empty for EDIT")
-            # Editing must not turn a booking action into another tool call.
-            if "tool_name" in edited_arguments or "name" in edited_arguments:
-                raise ValueError("edited_arguments must not change the tool name")
-            unknown = set(edited_arguments) - set(approval.tool_arguments)
-            if unknown:
-                raise ValueError(
-                    "edited_arguments must only override existing arguments: "
-                    + ", ".join(sorted(unknown))
-                )
-
-    def _merge_edited_arguments(
-        self, approval: ApprovalRequest, edited_arguments: dict[str, Any]
-    ) -> dict[str, Any]:
-        """Apply a reviewer's edit as a patch over the Agent's original arguments.
-
-        ``HumanInTheLoopMiddleware`` replaces the tool arguments with the edited
-        action wholesale, so a partial edit would drop required fields such as the
-        consultation or itinerary id. The merged result is validated against the
-        tool schema here, before it can reach the graph.
-        """
-        merged = {**approval.tool_arguments, **edited_arguments}
-        schemas = {
-            "create_mock_booking": CreateMockBookingRequest,
-            "cancel_mock_booking": CancelMockBookingRequest,
-        }
-        model = schemas.get(approval.tool_name)
-        if model is None:
-            raise ValueError(
-                f"Approval request is not a HITL action: {approval.tool_name}"
-            )
-        try:
-            model.model_validate(merged)
-        except ValidationError as error:
-            raise ValueError(
-                f"edited_arguments rejected by tool schema: {error}"
-            ) from error
-        return merged
-
-    def _approval_progress_result(
-        self, consultation_id: str, decided: ApprovalRequest
-    ) -> dict[str, Any]:
-        consultation = self.get_consultation(consultation_id)
-        pending = self.list_pending_approvals(consultation_id)
-        return {
-            "consultation_id": consultation_id,
-            "thread_id": consultation.thread_id,
-            "status": ("WAITING_FOR_APPROVAL" if pending else "APPROVAL_COMPLETED"),
-            "decision": decided.as_dict(),
-            "approval_requests": [approval.as_dict() for approval in pending],
-        }
-
-    @correlated
-    def resume_approved_consultation(self, consultation_id: str) -> dict[str, Any]:
-        """Continue an interrupted thread once every action has a decision.
-
-        Kept as a separate entry point so a caller resuming directly gets its
-        own turn id. ``decide_approval`` bypasses it via ``_resume_inner`` and
-        stays in the turn it already opened - otherwise one approval split into
-        two audit chains and "what did this approval cost" needed two queries.
-        """
-        return self._resume_inner(consultation_id)
-
-    def _resume_inner(self, consultation_id: str) -> dict[str, Any]:
-        consultation = self.get_consultation(consultation_id)
-        pending = self.list_pending_approvals(consultation_id)
-        if pending:
-            return self._waiting_for_approval_result(consultation, pending, messages=[])
-
-        undecided_interrupts = self._undecided_interrupt_ids(consultation_id)
-        if not undecided_interrupts:
-            # Nothing left to resume: the pause was fully decided and already run.
-            return {
-                "consultation_id": consultation_id,
-                "thread_id": consultation.thread_id,
-                "status": "APPROVAL_COMPLETED",
-                "answer": "",
-                "tool_calls": [],
-                "approval_requests": [],
-                "messages": [],
-            }
-
-        decisions: list[dict[str, Any]] = []
-        interrupt_id = undecided_interrupts[0]
-        for approval in self._interrupt_approvals(consultation_id, interrupt_id):
-            decisions.append(self._decision_payload(approval))
-        return self._continue_thread(consultation, decisions, interrupt_id=interrupt_id)
-
-    def _undecided_interrupt_ids(self, consultation_id: str) -> list[str]:
-        """Interrupts whose actions all carry a decision but were never executed.
-
-        A fully rejected pause still counts as resumable: the middleware turns the
-        rejection into an error ``ToolMessage`` and lets the model explain or
-        replan, which is exactly the behaviour the project wants after a refusal.
-        """
-        ordered: list[str] = []
-        by_interrupt: dict[str, list[ApprovalRequest]] = {}
-        for approval in self.repository.list_approval_requests(consultation_id):
-            if not approval.interrupt_id:
-                continue
-            by_interrupt.setdefault(approval.interrupt_id, []).append(approval)
-            if approval.interrupt_id not in ordered:
-                ordered.append(approval.interrupt_id)
-        resumable = [
-            interrupt_id
-            for interrupt_id in ordered
-            if all(
-                approval.status is not ApprovalStatus.PENDING
-                for approval in by_interrupt[interrupt_id]
-            )
-            and not self._interrupt_executed(consultation_id, interrupt_id)
-        ]
-        return resumable
-
-    def _interrupt_approvals(
-        self, consultation_id: str, interrupt_id: str
-    ) -> list[ApprovalRequest]:
-        approvals = [
-            approval
-            for approval in self.repository.list_approval_requests(consultation_id)
-            if approval.interrupt_id == interrupt_id
-        ]
-        return sorted(approvals, key=lambda approval: approval.action_index or 0)
-
-    def _interrupt_executed(self, consultation_id: str, interrupt_id: str) -> bool:
-        """A decided interrupt counts as executed once its audit event exists."""
-        return any(
-            event.event_type == "APPROVAL_RESUMED"
-            and event.details.get("interrupt_id") == interrupt_id
-            for event in self.repository.list_audit_events(consultation_id)
-        )
-
-    @staticmethod
-    def _decision_payload(approval: ApprovalRequest) -> dict[str, Any]:
-        if approval.status is ApprovalStatus.REJECTED:
-            return {
-                "type": "reject",
-                "message": approval.decision_reason
-                or "顾问拒绝了该敏感操作，不要重试，除非顾问再次明确要求。",
-            }
-        if approval.decision is ApprovalDecision.EDIT:
-            return {
-                "type": "edit",
-                "edited_action": {
-                    "name": approval.tool_name,
-                    "args": approval.edited_arguments or approval.tool_arguments,
-                },
-            }
-        return {"type": "approve"}
-
-    def _continue_thread(
-        self,
-        consultation: Consultation,
-        decisions: list[dict[str, Any]],
-        *,
-        interrupt_id: str,
-    ) -> dict[str, Any]:
-        """Feed the human decisions back into the paused LangGraph thread."""
-        settings = load_agent_settings()
-        tools = self._build_agent_tools(ProviderSettings.from_env())
-
-        resume_lock = _THREAD_LOCKS.for_thread(consultation.thread_id)
-
-        async def run_resume():
-            # 恢复同样要持 thread 锁：恢复期间不允许同线程新请求插入
-            # （schedule 6.4 第 4 节的并发正确性要求）。
-            async with resume_lock:
-                return await _run_resume_inner()
-
-        async def _run_resume_inner():
-            async with self._checkpointer() as checkpointer:
-                config = _agent_config(
-                    consultation.thread_id,
-                    consultation.id,
-                    span_recorder=self._span_recorder(consultation.id),
-                )
-                agent = create_agent_app(
-                    self.agent_database,
-                    settings,
-                    checkpointer=checkpointer,
-                    tools=tools,
-                    repository=self.repository,
-                    consultation_id=consultation.id,
-                )
-                return await agent.ainvoke(
-                    Command(resume={"decisions": decisions}), config=config
-                )
-
-        # 与 chat 对称：恢复也会跑完整一轮 Agent，缺了这两行则"审批后到底
-        # 执行了什么"在日志里完全不可见（审计表里有，但要写 SQL 才看得到）。
-        with log_context(
-            consultation_id=consultation.id, thread_id=consultation.thread_id
-        ) as log:
-            log.info("恢复轮次开始 interrupt_id=%s", interrupt_id)
-        resume_started = time.monotonic()
-        result = await_turn(run_resume(), consultation_id=consultation.id)
-        finalized = self._finalize_agent_result(
-            consultation,
-            result,
-            resumed_interrupt_ids=(interrupt_id,),
-            duration_ms=_elapsed_ms(resume_started),
-        )
-        with log_context(
-            consultation_id=consultation.id, thread_id=consultation.thread_id
-        ) as log:
-            log.info(
-                "恢复轮次完成 status=%s tool_calls=%s",
-                finalized.get("status"),
-                ",".join(finalized.get("tool_calls") or []) or "none",
-            )
-        return finalized
-
     def chat_consultation_stream(
         self,
         consultation_id: str,
@@ -1294,10 +864,6 @@ class ConsultationService:
         between the CLI and the service layer.
         """
         consultation = self.get_consultation(consultation_id)
-        pending_result = self.get_pending_approval_result(consultation_id)
-        if pending_result is not None:
-            return _single_event(pending_result)
-
         loaded = load_agent_settings(env_file)
         settings = AgentSettings(
             model_mode=loaded.model_mode,
@@ -1434,35 +1000,10 @@ class ConsultationService:
         consultation: Consultation,
         result: dict[str, Any],
         *,
-        resumed_interrupt_ids: tuple[str, ...] = (),
         duration_ms: int | None = None,
     ) -> dict[str, Any]:
-        """Persist a finished Agent turn, or surface a fresh pause.
-
-        ``resumed_interrupt_ids`` names the pauses this call just continued. The
-        marker is written as soon as the graph leaves that pause, even when the
-        very next step pauses again on a new action: otherwise the consumed pause
-        would stay "resumable" and shadow every later one.
-        """
+        """Persist a finished Agent turn."""
         messages = result.get("messages", [])
-        approvals = self._record_approval_interrupts(consultation, result)
-        for interrupt_id in resumed_interrupt_ids:
-            if self._interrupt_executed(consultation.id, interrupt_id):
-                continue
-            self.repository.add_audit_event(
-                AuditEvent(
-                    consultation_id=consultation.id,
-                    event_type="APPROVAL_RESUMED",
-                    details={
-                        "thread_id": consultation.thread_id,
-                        "interrupt_id": interrupt_id,
-                    },
-                )
-            )
-        if approvals:
-            return self._waiting_for_approval_result(
-                consultation, approvals, messages=messages
-            )
         answer = _last_message_content(messages)
         tool_calls = [
             call["name"]

@@ -28,16 +28,5 @@ def test_cli_start_and_status_show_persisted_consultation(tmp_path, capsys):
     assert status["thread_id"] == created["thread_id"]
     assert status["status"] == "OPEN"
     assert status["messages"] == [{"role": "user", "content": "想去杭州"}]
-    assert status["approval_requests"] == []
 
 
-def test_cli_sensitive_tools_are_marked_for_human_approval(capsys):
-    assert main(["sensitive-tools"]) == 0
-    tools = json.loads(capsys.readouterr().out)
-
-    assert [tool["name"] for tool in tools] == [
-        "create_mock_booking",
-        "cancel_mock_booking",
-    ]
-    assert all(tool["requires_human_approval"] is True for tool in tools)
-    assert all(tool["permission"] == "SENSITIVE" for tool in tools)

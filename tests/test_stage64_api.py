@@ -131,7 +131,6 @@ def test_empty_collections_are_empty_lists_not_404(client):
     consultation_id = created["consultation_id"]
 
     assert client.get(f"/consultations/{consultation_id}/itineraries").json() == []
-    assert client.get(f"/consultations/{consultation_id}/approvals").json() == []
 
 
 def test_itineraries_endpoint_rejects_unknown_consultation(client):
@@ -153,10 +152,6 @@ def test_openapi_schema_lists_every_planned_endpoint(client):
         "/consultations/{consultation_id}/chat",
         "/consultations/{consultation_id}/itineraries",
         "/consultations/{consultation_id}/itineraries/{version_id}/select",
-        "/consultations/{consultation_id}/approvals",
-        "/approvals/{approval_id}/approve",
-        "/approvals/{approval_id}/reject",
-        "/consultations/{consultation_id}/resume",
         "/customers/{customer_id}/preferences",
         "/customers/{customer_id}/preferences/{key}",
     ):

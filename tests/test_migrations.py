@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import os
 
+import re
+
 import pytest
 from uuid import uuid4
 import sqlite3
@@ -34,8 +36,6 @@ EXPECTED_TABLES = {
     "itinerary_versions",
     "provider_requests",
     "customer_preferences",
-    "approval_requests",
-    "mock_bookings",
 }
 
 
@@ -105,31 +105,75 @@ def _load_migration_statements() -> list[str]:
     return list(module._UPGRADE_STATEMENTS)
 
 
-def test_migration_script_covers_every_table():
-    """迁移脚本里的建表语句必须覆盖全部 10 张表。
+def test_migration_0001_creates_every_core_table():
+    """0001 必须覆盖全部业务表。
 
-    这条不连库——直接读迁移模块里的 SQL 常量，所以永远能跑。
+    注意 0001 是**历史迁移**：阶段 11 删掉的两张表仍在其中，删除由 0002 负责。
+    改写 0001 会让已有的库对不上版本，所以这里只断言"核心八张表都在"。
     """
     created = set()
     for statement in _load_migration_statements():
         normalized = " ".join(statement.split())
         if normalized.startswith("CREATE TABLE"):
             created.add(normalized.split()[2])
-    assert created == EXPECTED_TABLES
+
+    assert EXPECTED_TABLES <= created
 
 
-def test_migration_defines_both_indexes():
+def test_migration_0001_still_declares_the_removed_tables():
+    """0001 描述的是"当时"的 schema，两张已弃用的表在其中是正常的。"""
+    created = set()
+    for statement in _load_migration_statements():
+        normalized = " ".join(statement.split())
+        if normalized.startswith("CREATE TABLE"):
+            created.add(normalized.split()[2])
+
+    assert {"approval_requests", "mock_bookings"} <= created
+
+
+def _load_migration_0002_statements() -> list[str]:
+    import importlib.util
+    import pathlib
+
+    path = (
+        pathlib.Path(__file__).resolve().parent.parent
+        / "migrations"
+        / "versions"
+        / "0002_drop_approval_and_booking.py"
+    )
+    spec = importlib.util.spec_from_file_location("migration_0002", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    # upgrade() 直接调用 op.execute，这里从源码里抽 SQL 更直观
+    source = pathlib.Path(path).read_text()
+    return re.findall(r'op\.execute\("(DROP TABLE [^"]+)"\)', source)
+
+
+def test_migration_0002_drops_the_removed_tables():
+    """阶段 11 的删除必须由一个新迁移完成，而不是回头改写 0001。"""
+    drops = _load_migration_0002_statements()
+
+    assert sorted(drops) == [
+        "DROP TABLE approval_requests",
+        "DROP TABLE mock_bookings",
+    ]
+
+
+def test_migration_defines_the_turn_span_index():
     created = [
         " ".join(s.split())
         for s in _load_migration_statements()
         if " ".join(s.split()).startswith(("CREATE INDEX", "CREATE UNIQUE INDEX"))
     ]
-    # turn_spans 的普通索引 + approval_requests 的部分唯一索引
+    # 0001 里两个索引（turn_spans 普通索引 + approval 部分唯一索引），
+    # 后者的表已被 0002 删除，索引随之消失。
     assert len(created) == 2
+    assert any("idx_turn_spans_turn" in item for item in created)
 
 
 def test_migration_keeps_check_constraints():
-    """6 处 CHECK 是标准 SQL，迁移里必须一个不少地保留。"""
+    """0001 里 3 处 CHECK：approval.status、approval.decision、booking.status。"""
     joined = " ".join(" ".join(s.split()) for s in _load_migration_statements())
 
     assert joined.count("CHECK (status IN") == 2

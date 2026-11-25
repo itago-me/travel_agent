@@ -42,12 +42,6 @@ class StartRequest(BaseModel):
     customer_id: str | None = None
 
 
-class ApprovalDecisionRequest(BaseModel):
-    decided_by: str = "cli"
-    reason: str = ""
-    edited_arguments: dict[str, Any] | None = None
-
-
 def _resolve_api_token(explicit: str | None = None) -> str | None:
     """Token from the argument or the environment; ``None`` means auth off.
 
@@ -232,37 +226,6 @@ def create_app(database_path: str | Path, api_token: str | None = None) -> FastA
         """Token spend per consultation - the bill-shaped view of a conversation."""
         _require_consultation(consultation_id)
         return service.consultation_usage(consultation_id)
-
-    @app.get("/consultations/{consultation_id}/approvals", dependencies=auth)
-    def pending_approvals(consultation_id: str) -> list[dict[str, Any]]:
-        return [
-            approval.as_dict()
-            for approval in service.list_pending_approvals(consultation_id)
-        ]
-
-    @app.post("/approvals/{approval_id}/approve", dependencies=auth)
-    def approve(approval_id: str, request: ApprovalDecisionRequest) -> dict[str, Any]:
-        return service.decide_approval(
-            approval_id,
-            "APPROVE",
-            decided_by=request.decided_by,
-            reason=request.reason,
-            edited_arguments=request.edited_arguments,
-        )
-
-    @app.post("/approvals/{approval_id}/reject", dependencies=auth)
-    def reject(approval_id: str, request: ApprovalDecisionRequest) -> dict[str, Any]:
-        return service.decide_approval(
-            approval_id,
-            "REJECT",
-            decided_by=request.decided_by,
-            reason=request.reason,
-        )
-
-    @app.post("/consultations/{consultation_id}/resume", dependencies=auth)
-    def resume(consultation_id: str) -> dict[str, Any]:
-        # 恢复不接受外部 interrupt_id：service 按 thread 上未决的审批自动续跑
-        return service.resume_approved_consultation(consultation_id)
 
     @app.get("/customers/{customer_id}/preferences", dependencies=auth)
     def preferences(customer_id: str) -> list[dict[str, Any]]:

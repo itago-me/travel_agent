@@ -108,18 +108,6 @@ def _write_paths():
             ),
         ),
         ("save_itinerary_version", lambda r: r.save_itinerary_version(GHOST, {}, [], {})),
-        (
-            "create_approval_request",
-            lambda r: r.create_approval_request(
-                GHOST, "any-thread", "create_mock_booking", {}, requested_by="agent"
-            ),
-        ),
-        (
-            "create_mock_booking",
-            lambda r: r.create_mock_booking(
-                GHOST, "any-version", total_amount=100, idempotency_key="k1"
-            ),
-        ),
         ("update_requirements", lambda r: r.update_requirements(GHOST, {})),
         (
             "update_consultation_status",
@@ -152,8 +140,6 @@ def test_no_orphan_rows_after_all_write_paths(repository):
         "itinerary_drafts",
         "itinerary_versions",
         "provider_requests",
-        "approval_requests",
-        "mock_bookings",
     )
     with repository._connect() as connection:
         for table in child_tables:
@@ -166,12 +152,3 @@ def test_no_orphan_rows_after_all_write_paths(repository):
 # ---------------------------------------------------------------------------
 
 
-def test_mock_booking_rejects_version_from_nowhere(repository, consultation):
-    """父行存在、但版本号不存在——必须被拦住，而不是写入孤儿 booking。"""
-    with pytest.raises(KeyError):
-        repository.create_mock_booking(
-            consultation.id,
-            "no-such-version",
-            total_amount=100,
-            idempotency_key="k1",
-        )

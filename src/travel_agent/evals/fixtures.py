@@ -17,7 +17,7 @@ from ..sqlite_providers import initialize_travel_data
 
 
 def eval_trip_date(offset_days: int = 14) -> date:
-    """A trip date far enough ahead to look like a real future booking.
+    """A trip date far enough ahead that it reads as a realistic future trip.
 
     Being relative to ``today`` keeps the suite meaningful whenever it runs;
     a hard-coded date silently rots.

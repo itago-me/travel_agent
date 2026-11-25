@@ -1,8 +1,7 @@
 """阶段 6.2 A/B：工具执行审计与调用预算。
 
-A（审计）：`create_mock_booking` / `cancel_mock_booking` 是唯一写资金的敏感
-操作，原先却是唯一没有审计的写操作——审计链只能证明"顾问批准过"，证明不了
-"批准后实际执行了什么"。工具执行成功/失败同样没有留痕。
+A（审计）：工具调用成功与失败都要留痕，否则审计链回答不了"这一轮到底查了
+什么、失败在哪"。阶段 11 移除虚拟预订后，审计对象只剩查询工具。
 
 B（上限）：全库没有 recursion_limit，也没有工具调用计数，模型陷入循环时
 没有任何停止条件。
@@ -18,7 +17,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 
 from travel_agent.agent import AgentSettings, create_agent_app
 from travel_agent.application import create_consultation_service
-from travel_agent.domain import AuditEvent, BookingStatus
+from travel_agent.domain import AuditEvent
 from travel_agent.repository import SQLiteRepository
 from travel_agent.tool_governance import ToolGovernanceMiddleware
 
@@ -42,93 +41,6 @@ def event_types(service, consultation_id):
         event.event_type
         for event in service.repository.list_audit_events(consultation_id)
     ]
-
-
-# --- A. 订单审计 ------------------------------------------------------------
-
-
-def test_creating_a_booking_records_an_audit_event(tmp_path):
-    service, consultation = make_service(tmp_path)
-    version_id = seed_version(service, consultation.id)
-
-    booking = service.repository.create_mock_booking(
-        consultation.id, version_id, total_amount=2790, idempotency_key="k1"
-    )
-
-    events = [
-        event
-        for event in service.repository.list_audit_events(consultation.id)
-        if event.event_type == "BOOKING_CREATED"
-    ]
-    assert len(events) == 1
-    details = events[0].details
-    assert details["booking_id"] == booking.id
-    assert details["itinerary_version_id"] == version_id
-    assert details["total_amount"] == 2790
-    assert details["idempotency_key"] == "k1"
-
-
-def test_idempotent_replay_does_not_record_a_second_booking_event(tmp_path):
-    """幂等重放返回原订单，不能让人以为又建了一单。"""
-    service, consultation = make_service(tmp_path)
-    version_id = seed_version(service, consultation.id)
-
-    service.repository.create_mock_booking(
-        consultation.id, version_id, total_amount=2790, idempotency_key="k1"
-    )
-    service.repository.create_mock_booking(
-        consultation.id, version_id, total_amount=2790, idempotency_key="k1"
-    )
-
-    assert event_types(service, consultation.id).count("BOOKING_CREATED") == 1
-
-
-def test_failed_booking_records_no_audit_event(tmp_path):
-    """校验失败时不能留下"已创建"的假记录。"""
-    service, consultation = make_service(tmp_path)
-    version_id = seed_version(service, consultation.id)
-
-    with pytest.raises(ValueError):
-        service.repository.create_mock_booking(
-            consultation.id, version_id, total_amount=0, idempotency_key="k1"
-        )
-
-    assert "BOOKING_CREATED" not in event_types(service, consultation.id)
-
-
-def test_cancelling_a_booking_records_an_audit_event(tmp_path):
-    service, consultation = make_service(tmp_path)
-    version_id = seed_version(service, consultation.id)
-    booking = service.repository.create_mock_booking(
-        consultation.id, version_id, total_amount=2790, idempotency_key="k1"
-    )
-
-    service.repository.cancel_mock_booking(
-        consultation.id, booking.id, reason="客户改期", idempotency_key="c1"
-    )
-
-    events = [
-        event
-        for event in service.repository.list_audit_events(consultation.id)
-        if event.event_type == "BOOKING_CANCELLED"
-    ]
-    assert len(events) == 1
-    assert events[0].details["booking_id"] == booking.id
-    assert events[0].details["cancellation_reason"] == "客户改期"
-
-
-def test_repeated_cancel_does_not_record_a_second_event(tmp_path):
-    service, consultation = make_service(tmp_path)
-    version_id = seed_version(service, consultation.id)
-    booking = service.repository.create_mock_booking(
-        consultation.id, version_id, total_amount=2790, idempotency_key="k1"
-    )
-    for _ in range(2):
-        service.repository.cancel_mock_booking(
-            consultation.id, booking.id, reason="客户改期", idempotency_key="c1"
-        )
-
-    assert event_types(service, consultation.id).count("BOOKING_CANCELLED") == 1
 
 
 # --- A. 工具执行审计 --------------------------------------------------------
@@ -170,10 +82,7 @@ class ToolCallingModel(BaseChatModel):
 
 def run_agent_turn(monkeypatch, database, consultation_id, model):
     """Run one real agent turn with governance middleware attached."""
-    from travel_agent.langchain_tools import (
-        create_sensitive_booking_tools,
-        create_travel_tools,
-    )
+    from travel_agent.langchain_tools import create_travel_tools
 
     monkeypatch.setattr("travel_agent.agent.create_chat_model", lambda _settings: model)
     settings = AgentSettings(
@@ -182,10 +91,7 @@ def run_agent_turn(monkeypatch, database, consultation_id, model):
     agent = create_agent_app(
         database,
         settings,
-        tools=[
-            *create_travel_tools(database),
-            *create_sensitive_booking_tools(database),
-        ],
+        tools=create_travel_tools(database),
         consultation_id=consultation_id,
     )
     return asyncio.run(agent.ainvoke({"messages": [{"role": "user", "content": "查询"}]}))
