@@ -32,9 +32,11 @@ from uuid import uuid4
 
 from .domain import (
     AuditEvent,
+    Consultant,
     Consultation,
     CustomerPreference,
     Message,
+    Session,
     utc_now,
 )
 from .repository import _percentiles
@@ -142,9 +144,9 @@ class PostgresRepository:
                 """
                 INSERT INTO consultations
                     (id, thread_id, consultant_id, customer_id, customer_name,
-                     status, trip_requirements, planning_constraints,
+                     status, trip_requirements, planning_constraints, created_by,
                      created_at, updated_at)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     consultation.id,
@@ -155,6 +157,7 @@ class PostgresRepository:
                     consultation.status,
                     json.dumps(consultation.trip_requirements, ensure_ascii=False),
                     json.dumps(consultation.planning_constraints, ensure_ascii=False),
+                    consultation.created_by or consultation.consultant_id,
                     consultation.created_at,
                     consultation.updated_at,
                 ),
@@ -179,6 +182,7 @@ class PostgresRepository:
             consultant_id=row["consultant_id"],
             customer_id=row["customer_id"],
             customer_name=row["customer_name"],
+            created_by=row["created_by"],
             status=row["status"],
             trip_requirements=json.loads(row["trip_requirements"]),
             planning_constraints=json.loads(row["planning_constraints"] or "{}"),
@@ -188,6 +192,68 @@ class PostgresRepository:
                 Message(role=m["role"], content=m["content"]) for m in message_rows
             ],
         )
+
+    def list_consultations(
+        self,
+        consultant_id: str | None = None,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        status: str | None = None,
+        query: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """会话摘要列表，按最近更新排序（与 SQLite 同语义）。"""
+        where, params = self._consultation_filters(consultant_id, status, query)
+        params.extend([limit, offset])
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"""SELECT c.id, c.consultant_id, c.created_by, c.customer_id,
+                           c.customer_name, c.status, c.created_at, c.updated_at,
+                           s.display_name AS consultant_name
+                    FROM consultations c
+                    LEFT JOIN consultants s ON s.id = c.consultant_id
+                    {where}
+                    ORDER BY c.updated_at DESC, c.id
+                    LIMIT %s OFFSET %s""",
+                tuple(params),
+            ).fetchall()
+        return [_consultation_summary(row) for row in rows]
+
+    def count_consultations(
+        self,
+        consultant_id: str | None = None,
+        *,
+        status: str | None = None,
+        query: str | None = None,
+    ) -> int:
+        """分页总数。与 ``list_consultations`` 共用同一套过滤条件。"""
+        where, params = self._consultation_filters(consultant_id, status, query)
+        with self._connect() as connection:
+            # 这个后端用 dict_row，必须按列名取——按位置索引会 KeyError。
+            row = connection.execute(
+                f"SELECT COUNT(*) AS total FROM consultations c {where}", tuple(params)
+            ).fetchone()
+        return int(row["total"])
+
+    @staticmethod
+    def _consultation_filters(
+        consultant_id: str | None, status: str | None, query: str | None
+    ) -> tuple[str, list[Any]]:
+        """两个后端共用的过滤条件构造（占位符换成 %s）。"""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if consultant_id is not None:
+            clauses.append("c.consultant_id = %s")
+            params.append(consultant_id)
+        if status is not None:
+            clauses.append("c.status = %s")
+            params.append(status)
+        if query:
+            escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            clauses.append("c.customer_name LIKE %s ESCAPE '\\'")
+            params.append(f"%{escaped}%")
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        return where, params
 
     def append_message(self, consultation_id: str, message: Message) -> None:
         now = utc_now()
@@ -638,3 +704,179 @@ class PostgresRepository:
             updated_at=row["updated_at"],
         )
 
+
+    # --- 顾问 ---------------------------------------------------------------
+
+    def create_consultant(self, consultant: Consultant) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """INSERT INTO consultants
+                       (id, username, password_hash, display_name, role,
+                        is_active, created_at, last_login_at)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
+                (
+                    consultant.id,
+                    consultant.username,
+                    consultant.password_hash,
+                    consultant.display_name,
+                    consultant.role,
+                    int(consultant.is_active),
+                    consultant.created_at,
+                    consultant.last_login_at,
+                ),
+            )
+
+    def get_consultant(self, consultant_id: str) -> Consultant:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM consultants WHERE id = %s", (consultant_id,)
+            ).fetchone()
+        if row is None:
+            raise KeyError(f"Consultant not found: {consultant_id}")
+        return _consultant_from_row(row)
+
+    def get_consultant_by_username(self, username: str) -> Consultant | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM consultants WHERE username = %s", (username,)
+            ).fetchone()
+        return _consultant_from_row(row) if row is not None else None
+
+    def list_consultants(self) -> list[Consultant]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM consultants ORDER BY created_at, username"
+            ).fetchall()
+        return [_consultant_from_row(row) for row in rows]
+
+    def update_consultant(
+        self,
+        consultant_id: str,
+        *,
+        display_name: str | None = None,
+        role: str | None = None,
+        is_active: bool | None = None,
+        password_hash: str | None = None,
+    ) -> None:
+        assignments: list[str] = []
+        params: list[Any] = []
+        for column, value in (
+            ("display_name", display_name),
+            ("role", role),
+            ("is_active", None if is_active is None else int(is_active)),
+            ("password_hash", password_hash),
+        ):
+            if value is not None:
+                assignments.append(f"{column} = %s")
+                params.append(value)
+        if not assignments:
+            return
+        with self._connect() as connection:
+            exists = connection.execute(
+                "SELECT 1 AS found FROM consultants WHERE id = %s", (consultant_id,)
+            ).fetchone()
+            if exists is None:
+                raise KeyError(f"Consultant not found: {consultant_id}")
+            params.append(consultant_id)
+            connection.execute(
+                f"UPDATE consultants SET {', '.join(assignments)} WHERE id = %s",
+                tuple(params),
+            )
+
+    def touch_last_login(self, consultant_id: str, at: str) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE consultants SET last_login_at = %s WHERE id = %s",
+                (at, consultant_id),
+            )
+
+    # --- 登录会话 -----------------------------------------------------------
+
+    def create_session(self, session: Session) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """INSERT INTO sessions
+                       (id, consultant_id, created_at, expires_at, last_seen_at, user_agent)
+                   VALUES (%s, %s, %s, %s, %s, %s)""",
+                (
+                    session.id,
+                    session.consultant_id,
+                    session.created_at,
+                    session.expires_at,
+                    session.last_seen_at,
+                    session.user_agent,
+                ),
+            )
+
+    def get_session(self, session_id: str) -> Session | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM sessions WHERE id = %s", (session_id,)
+            ).fetchone()
+        return _session_from_row(row) if row is not None else None
+
+    def list_sessions(self, consultant_id: str) -> list[Session]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM sessions WHERE consultant_id = %s ORDER BY created_at DESC",
+                (consultant_id,),
+            ).fetchall()
+        return [_session_from_row(row) for row in rows]
+
+    def touch_session(self, session_id: str, at: str) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE sessions SET last_seen_at = %s WHERE id = %s", (at, session_id)
+            )
+
+    def delete_session(self, session_id: str) -> bool:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "DELETE FROM sessions WHERE id = %s", (session_id,)
+            )
+            return cursor.rowcount > 0
+
+    def delete_expired_sessions(self, now: str) -> int:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "DELETE FROM sessions WHERE expires_at <= %s", (now,)
+            )
+            return cursor.rowcount
+
+
+def _consultant_from_row(row: dict[str, Any]) -> Consultant:
+    return Consultant(
+        id=row["id"],
+        username=row["username"],
+        password_hash=row["password_hash"],
+        display_name=row["display_name"],
+        role=row["role"],
+        is_active=bool(row["is_active"]),
+        created_at=row["created_at"],
+        last_login_at=row["last_login_at"],
+    )
+
+
+def _session_from_row(row: dict[str, Any]) -> Session:
+    return Session(
+        id=row["id"],
+        consultant_id=row["consultant_id"],
+        created_at=row["created_at"],
+        expires_at=row["expires_at"],
+        last_seen_at=row["last_seen_at"],
+        user_agent=row["user_agent"],
+    )
+
+
+def _consultation_summary(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "consultant_id": row["consultant_id"],
+        "created_by": row["created_by"],
+        "customer_id": row["customer_id"],
+        "customer_name": row["customer_name"],
+        "status": row["status"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+        "consultant_name": row["consultant_name"],
+    }

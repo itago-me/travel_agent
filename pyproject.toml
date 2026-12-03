@@ -12,6 +12,9 @@ dependencies = [
   # 镜像里必须能执行 `alembic upgrade head`。放 dev 组的话 Dockerfile
   # 只读 project.dependencies，装不进容器。
   "alembic>=1.13",
+  # 密码哈希：argon2id，故意慢且占内存，抬高暴力破解成本。
+  # 放主依赖是因为 auth.py 在导入时就要用它（登录接口依赖它）。
+  "argon2-cffi>=23.1",
   "SQLAlchemy>=2.0",
   "psycopg-pool>=3.2",
   "psycopg[binary]>=3.2",

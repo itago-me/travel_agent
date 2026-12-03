@@ -1125,6 +1125,51 @@ class ConsultationService:
             )
         )
 
+    def list_consultations(
+        self,
+        consultant_id: str | None = None,
+        *,
+        limit: int = 20,
+        offset: int = 0,
+        status: str | None = None,
+        query: str | None = None,
+    ) -> dict[str, Any]:
+        """工作台列表：一页摘要 + 总数。
+
+        返回 ``items`` 与 ``total`` 而不是裸列表，因为分页控件需要总数才知道有
+        几页；让前端再发一次"只取 count"的请求是多余的往返。
+
+        ``consultant_id=None`` 是管理员视角（全部）。这个参数由 API 层根据登录
+        身份决定，**不接受客户端传入**。
+        """
+        if limit <= 0:
+            raise ValueError("limit 必须为正数")
+        items = self.repository.list_consultations(
+            consultant_id, limit=limit, offset=max(offset, 0), status=status, query=query
+        )
+        total = self.repository.count_consultations(
+            consultant_id, status=status, query=query
+        )
+        return {"items": items, "total": total, "limit": limit, "offset": max(offset, 0)}
+
+    def update_consultation_status(self, consultation_id: str, status: str) -> None:
+        """改会话状态（OPEN / CLOSED），并留一条审计。"""
+        allowed = {"OPEN", "CLOSED"}
+        if status not in allowed:
+            raise ValueError(f"status 必须是 {sorted(allowed)} 之一")
+        self.repository.update_consultation_status(consultation_id, status)
+        self.repository.add_audit_event(
+            AuditEvent(
+                consultation_id=consultation_id,
+                event_type="STATUS_CHANGED",
+                details={"status": status},
+            )
+        )
+
+    def selected_itinerary(self, consultation_id: str) -> dict[str, Any] | None:
+        """客户已确认的那一版；没有就返回 None（不是错误）。"""
+        return self.repository.get_selected_itinerary(consultation_id)
+
     def update_requirements(
         self, consultation_id: str, requirements: dict[str, Any]
     ) -> None:

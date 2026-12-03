@@ -10,6 +10,7 @@
 import pytest
 from fastapi.testclient import TestClient
 
+from conftest import login, seed_account
 from travel_agent.api import create_app
 from travel_agent.application import create_consultation_service
 from travel_agent.domain import AuditEvent
@@ -172,7 +173,11 @@ def test_window_filter_excludes_old_turns(service):
 def client(tmp_path, monkeypatch):
     for provider in ("HOTEL", "TRANSPORT", "ATTRACTION"):
         monkeypatch.setenv(f"TRAVEL_AGENT_{provider}_PROVIDER", "sqlite")
-    return TestClient(create_app(tmp_path / "api_metrics.db"))
+    database = tmp_path / "api_metrics.db"
+    seed_account(database)
+    client = TestClient(create_app(database), base_url="https://testserver")
+    login(client)
+    return client
 
 
 def test_metrics_endpoint_shape(client):

@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     status = subparsers.add_parser("status")
     status.add_argument("consultation_id")
+
+    add_consultant = subparsers.add_parser("create-consultant")
+    add_consultant.add_argument("--username", required=True)
+    add_consultant.add_argument("--display-name", required=True)
+    add_consultant.add_argument(
+        "--role", choices=("CONSULTANT", "ADMIN"), default="CONSULTANT"
+    )
+    add_consultant.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="从标准输入读密码（脚本化用）；默认交互式输入，避免密码进 shell 历史",
+    )
 
     parser.add_argument(
         "--log-level",
@@ -355,6 +368,45 @@ def main(argv: list[str] | None = None) -> int:
         Path(args.database),
         Path(args.checkpoint_database) if args.checkpoint_database else None,
     )
+    if args.command == "create-consultant":
+        from getpass import getpass
+        from uuid import uuid4
+
+        from .auth import MIN_PASSWORD_LENGTH, hash_password
+        from .domain import Consultant
+
+        password = sys.stdin.readline().rstrip("\n") if args.password_stdin else getpass("密码: ")
+        if not args.password_stdin:
+            if password != getpass("再输入一次: "):
+                return _fail(parser, "两次输入的密码不一致")
+        try:
+            password_hash = hash_password(password)
+        except ValueError as error:
+            return _fail(parser, str(error))
+
+        consultant = Consultant(
+            id=str(uuid4()),
+            username=args.username,
+            password_hash=password_hash,
+            display_name=args.display_name,
+            role=args.role,
+        )
+        try:
+            service.repository.create_consultant(consultant)
+        except Exception as error:  # noqa: BLE001 - 唯一约束的错误类型因后端而异
+            return _fail(parser, f"创建失败（用户名可能已存在）: {error}")
+        print(
+            json.dumps(
+                {
+                    "id": consultant.id,
+                    "username": consultant.username,
+                    "role": consultant.role,
+                    "min_password_length": MIN_PASSWORD_LENGTH,
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0
     if args.command == "start":
         consultation = service.create_consultation(
             args.consultant_id,

@@ -33,6 +33,13 @@ env/
 .deps/
 .tools/
 
+# ── 前端 ──
+# node_modules 必须排除：239MB 会拖慢每次构建，且镜像内会用 npm ci 重装。
+# dist 排除是因为它在镜像里现场构建；本地的可能过期。
+web/node_modules/
+web/dist/
+web/.vite/
+
 # ── 测试、评测与实验：运行时不依赖 ──
 tests/
 evals/

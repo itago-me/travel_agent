@@ -1,0 +1,8 @@
+node_modules/
+dist/
+
+# tsc -b 的增量构建缓存：单行二进制式 JSON，每次构建都变，不该进版本库
+*.tsbuildinfo
+
+# Vite 的依赖预构建缓存
+.vite/

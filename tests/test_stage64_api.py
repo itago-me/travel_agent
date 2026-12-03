@@ -14,6 +14,7 @@
 import pytest
 from fastapi.testclient import TestClient
 
+from conftest import login, seed_account
 from travel_agent.api import create_app
 
 
@@ -22,8 +23,14 @@ def client(tmp_path, monkeypatch):
     """An API client bound to a throwaway database."""
     for provider in ("HOTEL", "TRANSPORT", "ATTRACTION"):
         monkeypatch.setenv(f"TRAVEL_AGENT_{provider}_PROVIDER", "sqlite")
-    app = create_app(tmp_path / "api.db")
-    return TestClient(app)
+    database = tmp_path / "api.db"
+    app = create_app(database)
+    # 业务端点现在只认 cookie 会话。用管理员登录：这些测试会显式指定
+    # consultant_id，而只有管理员能替别人建单。
+    seed_account(database)
+    client = TestClient(app, base_url="https://testserver")
+    login(client)
+    return client
 
 
 # --- 建单与查单 -------------------------------------------------------------
@@ -222,8 +229,12 @@ def client_with_model(tmp_path, monkeypatch):
     model = _StubModel()
     monkeypatch.setattr(agent_module, "_import_chat_openai", lambda: (lambda **kw: model))
 
-    app = create_app(tmp_path / "api_chat.db")
-    return TestClient(app), model
+    database = tmp_path / "api_chat.db"
+    app = create_app(database)
+    seed_account(database)
+    client = TestClient(app, base_url="https://testserver")
+    login(client)
+    return client, model
 
 
 def test_chat_endpoint_completes_a_turn(client_with_model):
@@ -273,20 +284,9 @@ def test_chat_on_unknown_consultation_is_404(client_with_model):
     assert response.status_code == 404
 
 
-def test_resume_endpoint_rejects_unknown_consultation(client):
-    response = client.post("/consultations/nope/resume")
-
-    assert response.status_code == 404
-
-
-def test_approve_endpoint_rejects_unknown_approval(client):
-    response = client.post(
-        "/approvals/nope/approve", json={"decided_by": "c1"}
-    )
-
-    # 未知 id 必须是 404：500 会让调用方以为服务坏了
-    assert response.status_code == 404
-
+# 阶段 11 移除了 HITL：/consultations/{id}/resume 与 /approvals/{id}/approve
+# 已不存在，对应的两条测试随之删除。它们此前"通过"是因为路由不存在返回 404，
+# 而不是因为端点行为正确——留在那里只会给出虚假的覆盖信心。
 
 def test_select_endpoint_rejects_unknown_version(client):
     created = client.post(

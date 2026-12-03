@@ -36,9 +36,11 @@ from typing import Any, Protocol
 
 from .domain import (
     AuditEvent,
+    Consultant,
     Consultation,
     CustomerPreference,
     Message,
+    Session,
 )
 
 
@@ -66,6 +68,58 @@ class RepositoryProtocol(Protocol):
     ) -> None: ...
 
     def update_consultation_status(self, consultation_id: str, status: str) -> None: ...
+
+    def list_consultations(
+        self,
+        consultant_id: str | None = None,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        status: str | None = None,
+        query: str | None = None,
+    ) -> list[dict[str, Any]]: ...
+
+    def count_consultations(
+        self,
+        consultant_id: str | None = None,
+        *,
+        status: str | None = None,
+        query: str | None = None,
+    ) -> int: ...
+
+    # --- 身份：顾问与登录会话 -----------------------------------------------
+
+    def create_consultant(self, consultant: Consultant) -> None: ...
+
+    def get_consultant(self, consultant_id: str) -> Consultant: ...
+
+    def get_consultant_by_username(self, username: str) -> Consultant | None: ...
+
+    def list_consultants(self) -> list[Consultant]: ...
+
+    def update_consultant(
+        self,
+        consultant_id: str,
+        *,
+        display_name: str | None = None,
+        role: str | None = None,
+        is_active: bool | None = None,
+        password_hash: str | None = None,
+    ) -> None: ...
+
+    def touch_last_login(self, consultant_id: str, at: str) -> None: ...
+
+    def create_session(self, session: Session) -> None: ...
+
+    def get_session(self, session_id: str) -> Session | None: ...
+
+    def list_sessions(self, consultant_id: str) -> list[Session]: ...
+
+    def touch_session(self, session_id: str, at: str) -> None: ...
+
+    def delete_session(self, session_id: str) -> bool: ...
+
+    def delete_expired_sessions(self, now: str) -> int: ...
 
     # --- 追踪 ---------------------------------------------------------------
 

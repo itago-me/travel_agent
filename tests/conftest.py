@@ -76,6 +76,63 @@ def _isolate_from_dotenv(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# 账号与登录（阶段 12 起，业务端点只认 cookie 会话）
+# ---------------------------------------------------------------------------
+
+TEST_ADMIN_USERNAME = "test-admin"
+TEST_ADMIN_PASSWORD = "test-admin-pass"
+TEST_CSRF_HEADERS = {"X-Requested-With": "XMLHttpRequest"}
+
+
+def seed_account(
+    database,
+    *,
+    username: str = TEST_ADMIN_USERNAME,
+    password: str = TEST_ADMIN_PASSWORD,
+    role: str = "ADMIN",
+    display_name: str | None = None,
+    is_active: bool = True,
+    consultant_id: str | None = None,
+):
+    """在 `database` 里建一个账号，返回该 ``Consultant``。
+
+    默认是**管理员**：很多既有接口测试会显式传 ``consultant_id``，只有管理员
+    能指定负责人。需要验证"顾问只能看自己的"时传 ``role="CONSULTANT"``。
+    """
+    from uuid import uuid4
+
+    from travel_agent.auth import hash_password
+    from travel_agent.domain import Consultant
+    from travel_agent.repository import SQLiteRepository
+
+    repository = SQLiteRepository(database)
+    consultant = Consultant(
+        id=consultant_id or str(uuid4()),
+        username=username,
+        password_hash=hash_password(password),
+        display_name=display_name or username,
+        role=role,
+        is_active=is_active,
+    )
+    repository.create_consultant(consultant)
+    return consultant
+
+
+def login(client, username: str = TEST_ADMIN_USERNAME, password: str = TEST_ADMIN_PASSWORD):
+    """登录并让 client 带上 cookie 与 CSRF 头。
+
+    CSRF 头一次性写进 client 的默认 headers：业务端点的状态变更请求都要求它，
+    每个调用点重复写只会让测试变吵。真实前端同样是统一加一个头。
+    """
+    response = client.post(
+        "/auth/login", json={"username": username, "password": password}
+    )
+    assert response.status_code == 200, response.text
+    client.headers.update(TEST_CSRF_HEADERS)
+    return response
+
+
 def pytest_addoption(parser):
     parser.addoption(
         "--backend",

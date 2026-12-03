@@ -78,8 +78,14 @@ def sqlite_schema(tmp_path_factory):
 
 
 def test_sqlite_reference_has_every_expected_table(sqlite_schema):
-    """基准本身要正确——否则后面「对比通过」毫无意义。"""
-    assert sqlite_schema["tables"] == EXPECTED_TABLES
+    """基准本身要正确——否则后面「对比通过」毫无意义。
+
+    ``EXPECTED_TABLES`` 是**业务表**（阶段 12 之前的八张）。阶段 12 新增的
+    ``consultants`` / ``sessions`` 属于身份层，单独断言，避免把两件事混在一个
+    清单里。
+    """
+    assert EXPECTED_TABLES <= sqlite_schema["tables"]
+    assert {"consultants", "sessions"} <= sqlite_schema["tables"]
 
 
 def _load_migration_statements() -> list[str]:

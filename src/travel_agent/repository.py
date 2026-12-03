@@ -6,9 +6,11 @@ from uuid import uuid4
 
 from .domain import (
     AuditEvent,
+    Consultant,
     Consultation,
     CustomerPreference,
     Message,
+    Session,
     utc_now,
 )
 
@@ -37,7 +39,168 @@ def _percentiles(values: list[int]) -> dict[str, int]:
     }
 
 
-class SQLiteRepository:
+class SQLiteIdentityMixin:
+    """顾问与登录状态的读写（阶段 12）。
+
+    单独成 mixin 而不是全部塞进 ``SQLiteRepository``：身份层的字段与业务聚合根
+    没有交集，混在一起会让那个类继续膨胀（它已经一千多行）。
+    """
+
+    # --- 顾问 ---------------------------------------------------------------
+
+    def create_consultant(self, consultant: Consultant) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO consultants
+                    (id, username, password_hash, display_name, role,
+                     is_active, created_at, last_login_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    consultant.id,
+                    consultant.username,
+                    consultant.password_hash,
+                    consultant.display_name,
+                    consultant.role,
+                    int(consultant.is_active),
+                    consultant.created_at,
+                    consultant.last_login_at,
+                ),
+            )
+
+    def get_consultant(self, consultant_id: str) -> Consultant:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM consultants WHERE id = ?", (consultant_id,)
+            ).fetchone()
+        if row is None:
+            raise KeyError(f"Consultant not found: {consultant_id}")
+        return _consultant_from_row(row)
+
+    def get_consultant_by_username(self, username: str) -> Consultant | None:
+        """登录时按用户名找人。区分大小写由 username 的存储方式决定。"""
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM consultants WHERE username = ?", (username,)
+            ).fetchone()
+        return _consultant_from_row(row) if row is not None else None
+
+    def list_consultants(self) -> list[Consultant]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM consultants ORDER BY created_at, username"
+            ).fetchall()
+        return [_consultant_from_row(row) for row in rows]
+
+    def update_consultant(
+        self,
+        consultant_id: str,
+        *,
+        display_name: str | None = None,
+        role: str | None = None,
+        is_active: bool | None = None,
+        password_hash: str | None = None,
+    ) -> None:
+        """只更新传入的字段。
+
+        离职用 ``is_active=False`` 而不是删除：他名下还有会话与审计记录，删行
+        会破坏引用，也会让历史无法追溯。
+        """
+        assignments: list[str] = []
+        params: list[Any] = []
+        for column, value in (
+            ("display_name", display_name),
+            ("role", role),
+            ("is_active", None if is_active is None else int(is_active)),
+            ("password_hash", password_hash),
+        ):
+            if value is not None:
+                assignments.append(f"{column} = ?")
+                params.append(value)
+        if not assignments:
+            return
+        with self._connect() as connection:
+            exists = connection.execute(
+                "SELECT 1 FROM consultants WHERE id = ?", (consultant_id,)
+            ).fetchone()
+            if exists is None:
+                raise KeyError(f"Consultant not found: {consultant_id}")
+            params.append(consultant_id)
+            connection.execute(
+                f"UPDATE consultants SET {', '.join(assignments)} WHERE id = ?",
+                tuple(params),
+            )
+
+    def touch_last_login(self, consultant_id: str, at: str) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE consultants SET last_login_at = ? WHERE id = ?",
+                (at, consultant_id),
+            )
+
+    # --- 登录会话 -----------------------------------------------------------
+
+    def create_session(self, session: Session) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO sessions
+                    (id, consultant_id, created_at, expires_at, last_seen_at, user_agent)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    session.id,
+                    session.consultant_id,
+                    session.created_at,
+                    session.expires_at,
+                    session.last_seen_at,
+                    session.user_agent,
+                ),
+            )
+
+    def get_session(self, session_id: str) -> Session | None:
+        """按 id 取会话。
+
+        这里**不判断过期**：过期是认证层的语义（过期与"不存在"要区分对待——
+        前者应提示重新登录，后者是无效凭证）。仓储只负责如实返回。
+        """
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM sessions WHERE id = ?", (session_id,)
+            ).fetchone()
+        return _session_from_row(row) if row is not None else None
+
+    def list_sessions(self, consultant_id: str) -> list[Session]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM sessions WHERE consultant_id = ? ORDER BY created_at DESC",
+                (consultant_id,),
+            ).fetchall()
+        return [_session_from_row(row) for row in rows]
+
+    def touch_session(self, session_id: str, at: str) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE sessions SET last_seen_at = ? WHERE id = ?", (at, session_id)
+            )
+
+    def delete_session(self, session_id: str) -> bool:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "DELETE FROM sessions WHERE id = ?", (session_id,)
+            )
+            return cursor.rowcount > 0
+
+    def delete_expired_sessions(self, now: str) -> int:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "DELETE FROM sessions WHERE expires_at <= ?", (now,)
+            )
+            return cursor.rowcount
+
+
+class SQLiteRepository(SQLiteIdentityMixin):
     def __init__(self, database_path: str | Path):
         self.database_path = Path(database_path)
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
@@ -132,6 +295,32 @@ class SQLiteRepository:
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (customer_id, preference_key)
                 );
+                -- 阶段 12：顾问从字符串变成实体（可停用、有角色、可登录）
+                CREATE TABLE IF NOT EXISTS consultants (
+                    id TEXT PRIMARY KEY,
+                    username TEXT NOT NULL UNIQUE,
+                    password_hash TEXT NOT NULL,
+                    display_name TEXT NOT NULL,
+                    role TEXT NOT NULL
+                        CHECK (role IN ('CONSULTANT','ADMIN')),
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    last_login_at TEXT
+                );
+                -- 登录状态：随机不透明 token，可撤销
+                CREATE TABLE IF NOT EXISTS sessions (
+                    id TEXT PRIMARY KEY,
+                    consultant_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    last_seen_at TEXT,
+                    user_agent TEXT,
+                    FOREIGN KEY (consultant_id) REFERENCES consultants(id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_sessions_consultant
+                    ON sessions(consultant_id);
+                CREATE INDEX IF NOT EXISTS idx_sessions_expires
+                    ON sessions(expires_at);
                 """
             )
             # 阶段 11 移除了审批与虚拟订单。旧库里可能还留着这两张表，
@@ -148,6 +337,14 @@ class SQLiteRepository:
             if "customer_id" not in columns:
                 connection.execute(
                     "ALTER TABLE consultations ADD COLUMN customer_id TEXT NOT NULL DEFAULT ''"
+                )
+            if "created_by" not in columns:
+                # 不可变的创建者；老库按当前负责人回填，这是唯一可用的猜测。
+                connection.execute(
+                    "ALTER TABLE consultations ADD COLUMN created_by TEXT NOT NULL DEFAULT ''"
+                )
+                connection.execute(
+                    "UPDATE consultations SET created_by = consultant_id WHERE created_by = ''"
                 )
             draft_columns = {
                 row[1]
@@ -168,8 +365,8 @@ class SQLiteRepository:
                 """
                 INSERT INTO consultations
                     (id, thread_id, consultant_id, customer_id, customer_name,
-                     status, trip_requirements, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     status, trip_requirements, created_by, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     consultation.id,
@@ -179,6 +376,7 @@ class SQLiteRepository:
                     consultation.customer_name,
                     consultation.status,
                     json.dumps(consultation.trip_requirements, ensure_ascii=False),
+                    consultation.created_by or consultation.consultant_id,
                     consultation.created_at,
                     consultation.updated_at,
                 ),
@@ -204,12 +402,90 @@ class SQLiteRepository:
             customer_name=row["customer_name"],
             status=row["status"],
             customer_id=row["customer_id"] or f"legacy:{row['customer_name']}",
+            created_by=row["created_by"],
             messages=[Message(item["role"], item["content"]) for item in messages],
             trip_requirements=json.loads(row["trip_requirements"]),
             planning_constraints=json.loads(row["planning_constraints"]),
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )
+
+    def list_consultations(
+        self,
+        consultant_id: str | None = None,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        status: str | None = None,
+        query: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """会话摘要列表，按最近更新排序。
+
+        ``consultant_id`` 为 None 表示"全部"（管理员视角）。**过滤必须在这里
+        发生**——取出来再筛会把别人的数据读进内存，也容易在调用方漏判。
+
+        不返回 ``messages``：列表页要的是元信息，把每个会话的消息全读出来是
+        纯粹的浪费（100 个会话可能就是几千行）。
+
+        ``consultant_name`` 来自 LEFT JOIN：管理员视角下只显示一串 uuid 对
+        使用者没有意义。用 LEFT 而不是 INNER，因为 CLI 可能建出没有对应账号的
+        会话，那种行不该从列表里消失。
+        """
+        where, params = self._consultation_filters(consultant_id, status, query)
+        params.extend([limit, offset])
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"""SELECT c.id, c.consultant_id, c.created_by, c.customer_id,
+                           c.customer_name, c.status, c.created_at, c.updated_at,
+                           s.display_name AS consultant_name
+                    FROM consultations c
+                    LEFT JOIN consultants s ON s.id = c.consultant_id
+                    {where}
+                    ORDER BY c.updated_at DESC, c.id
+                    LIMIT ? OFFSET ?""",
+                tuple(params),
+            ).fetchall()
+        return [_consultation_summary(row) for row in rows]
+
+    def count_consultations(
+        self,
+        consultant_id: str | None = None,
+        *,
+        status: str | None = None,
+        query: str | None = None,
+    ) -> int:
+        """分页总数。与 ``list_consultations`` 共用同一套过滤条件。"""
+        where, params = self._consultation_filters(consultant_id, status, query)
+        with self._connect() as connection:
+            row = connection.execute(
+                f"SELECT COUNT(*) FROM consultations c {where}", tuple(params)
+            ).fetchone()
+        return int(row[0])
+
+    @staticmethod
+    def _consultation_filters(
+        consultant_id: str | None, status: str | None, query: str | None
+    ) -> tuple[str, list[Any]]:
+        """Build the WHERE clause once so list and count cannot drift apart.
+
+        两处各写一遍时，最容易发生的是"列表加了筛选、计数忘了加"，于是分页
+        总数对不上——页面上表现为"明明只有 3 条却显示 10 页"。
+        """
+        clauses: list[str] = []
+        params: list[Any] = []
+        if consultant_id is not None:
+            clauses.append("c.consultant_id = ?")
+            params.append(consultant_id)
+        if status is not None:
+            clauses.append("c.status = ?")
+            params.append(status)
+        if query:
+            # LIKE 的通配符要转义掉，否则用户输入 "%" 会匹配全部。
+            escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            clauses.append("c.customer_name LIKE ? ESCAPE '\\'")
+            params.append(f"%{escaped}%")
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        return where, params
 
     def append_message(self, consultation_id: str, message: Message) -> None:
         now = utc_now()
@@ -738,3 +1014,41 @@ class SQLiteRepository:
         ).fetchone()
         if row is None:
             raise KeyError(f"Consultation not found: {consultation_id}")
+
+
+def _consultant_from_row(row: Any) -> Consultant:
+    return Consultant(
+        id=row["id"],
+        username=row["username"],
+        password_hash=row["password_hash"],
+        display_name=row["display_name"],
+        role=row["role"],
+        is_active=bool(row["is_active"]),
+        created_at=row["created_at"],
+        last_login_at=row["last_login_at"],
+    )
+
+
+def _session_from_row(row: Any) -> Session:
+    return Session(
+        id=row["id"],
+        consultant_id=row["consultant_id"],
+        created_at=row["created_at"],
+        expires_at=row["expires_at"],
+        last_seen_at=row["last_seen_at"],
+        user_agent=row["user_agent"],
+    )
+
+
+def _consultation_summary(row: Any) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "consultant_id": row["consultant_id"],
+        "created_by": row["created_by"],
+        "customer_id": row["customer_id"],
+        "customer_name": row["customer_name"],
+        "status": row["status"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+        "consultant_name": row["consultant_name"],
+    }

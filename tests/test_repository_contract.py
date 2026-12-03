@@ -23,8 +23,10 @@ import pytest
 
 from travel_agent.domain import (
     AuditEvent,
+    Consultant,
     Consultation,
     Message,
+    Session,
     utc_now,
 )
 from travel_agent.postgres_repository import PostgresRepository
@@ -261,3 +263,214 @@ def test_usage_and_metrics_aggregate_the_audit_trail(repository):
     assert metrics["turns"]["completed"] == 1
     assert metrics["latency_ms"]["max"] == 1200
     assert metrics["tools"]["per_turn"] == 2.0
+
+
+# ---------------------------------------------------------------------------
+# 阶段 12：身份层与列表查询（同一套断言跑两种后端）
+# ---------------------------------------------------------------------------
+
+
+def _consultant(username: str, role: str = "CONSULTANT", **overrides) -> Consultant:
+    from uuid import uuid4
+
+    fields = {
+        "id": str(uuid4()),
+        "username": username,
+        "password_hash": "argon2-placeholder",
+        "display_name": username,
+        "role": role,
+    }
+    fields.update(overrides)
+    return Consultant(**fields)
+
+
+def test_consultant_roundtrip(repository):
+    consultant = _consultant("alice")
+
+    repository.create_consultant(consultant)
+    loaded = repository.get_consultant(consultant.id)
+
+    assert loaded.username == "alice"
+    assert loaded.display_name == "alice"
+    assert loaded.role == "CONSULTANT"
+    assert loaded.is_active is True
+    assert loaded.last_login_at is None
+
+
+def test_username_is_unique(repository):
+    from uuid import uuid4
+
+    repository.create_consultant(_consultant("alice"))
+
+    import pytest
+
+    with pytest.raises(Exception):  # 唯一约束由数据库执行，异常类型因后端而异
+        repository.create_consultant(
+            Consultant(
+                id=str(uuid4()),
+                username="alice",
+                password_hash="x",
+                display_name="另一个 alice",
+                role="CONSULTANT",
+            )
+        )
+
+
+def test_lookup_by_username_returns_none_when_missing(repository):
+    assert repository.get_consultant_by_username("nobody") is None
+
+
+def test_update_consultant_only_touches_given_fields(repository):
+    consultant = _consultant("bob")
+    repository.create_consultant(consultant)
+
+    repository.update_consultant(consultant.id, is_active=False)
+
+    loaded = repository.get_consultant(consultant.id)
+    assert loaded.is_active is False
+    assert loaded.display_name == "bob"          # 未传 → 不变
+    assert loaded.role == "CONSULTANT"           # 未传 → 不变
+
+
+def test_updating_an_unknown_consultant_raises_key_error(repository):
+    import pytest
+
+    with pytest.raises(KeyError):
+        repository.update_consultant("no-such-consultant", is_active=False)
+
+
+def test_last_login_can_be_recorded(repository):
+    consultant = _consultant("carol")
+    repository.create_consultant(consultant)
+
+    repository.touch_last_login(consultant.id, "2026-01-01T00:00:00+00:00")
+
+    assert (
+        repository.get_consultant(consultant.id).last_login_at
+        == "2026-01-01T00:00:00+00:00"
+    )
+
+
+def test_session_lifecycle(repository):
+    consultant = _consultant("dave")
+    repository.create_consultant(consultant)
+    session = Session(
+        id="session-1",
+        consultant_id=consultant.id,
+        created_at="2026-01-01T00:00:00+00:00",
+        expires_at="2026-01-02T00:00:00+00:00",
+        user_agent="pytest",
+    )
+
+    repository.create_session(session)
+    loaded = repository.get_session("session-1")
+    assert loaded is not None
+    assert loaded.consultant_id == consultant.id
+    assert loaded.user_agent == "pytest"
+
+    repository.touch_session("session-1", "2026-01-01T12:00:00+00:00")
+    assert repository.get_session("session-1").last_seen_at == "2026-01-01T12:00:00+00:00"
+
+    assert repository.delete_session("session-1") is True
+    assert repository.get_session("session-1") is None
+    assert repository.delete_session("session-1") is False
+
+
+def test_expired_sessions_are_deleted_by_cutoff(repository):
+    consultant = _consultant("erin")
+    repository.create_consultant(consultant)
+    for index, expires in enumerate(
+        ("2026-01-01T00:00:00+00:00", "2026-06-01T00:00:00+00:00")
+    ):
+        repository.create_session(
+            Session(
+                id=f"s{index}",
+                consultant_id=consultant.id,
+                created_at="2026-01-01T00:00:00+00:00",
+                expires_at=expires,
+            )
+        )
+
+    removed = repository.delete_expired_sessions("2026-03-01T00:00:00+00:00")
+
+    assert removed == 1
+    assert repository.get_session("s0") is None
+    assert repository.get_session("s1") is not None
+
+
+def test_list_sessions_is_scoped_to_one_consultant(repository):
+    alice, bob = _consultant("alice"), _consultant("bob")
+    for person in (alice, bob):
+        repository.create_consultant(person)
+        repository.create_session(
+            Session(
+                id=f"{person.username}-session",
+                consultant_id=person.id,
+                created_at="2026-01-01T00:00:00+00:00",
+                expires_at="2026-02-01T00:00:00+00:00",
+            )
+        )
+
+    assert [s.id for s in repository.list_sessions(alice.id)] == ["alice-session"]
+
+
+def test_list_consultations_filters_by_owner(repository):
+    """列表的隔离就发生在这里：过滤不生效，多顾问就是空话。"""
+    alice, bob = _consultant("alice"), _consultant("bob")
+    repository.create_consultant(alice)
+    repository.create_consultant(bob)
+    for owner, name in ((alice.id, "张三"), (bob.id, "李四")):
+        entity = _consultation(consultant_id=owner, customer_name=name)
+        repository.create_consultation(entity)
+
+    mine = repository.list_consultations(alice.id)
+    everyone = repository.list_consultations(None)
+
+    assert [row["customer_name"] for row in mine] == ["张三"]
+    assert len(everyone) == 2
+
+
+def test_list_consultations_reports_the_two_ownership_fields(repository):
+    alice, bob = _consultant("alice"), _consultant("bob")
+    repository.create_consultant(alice)
+    repository.create_consultant(bob)
+    # 模拟"转移后"：B 负责，A 建档
+    entity = _consultation(consultant_id=bob.id, created_by=alice.id)
+    repository.create_consultation(entity)
+
+    row = repository.list_consultations(bob.id)[0]
+
+    assert row["consultant_id"] == bob.id
+    assert row["created_by"] == alice.id
+
+
+def test_list_consultations_paginates_and_counts(repository):
+    alice = _consultant("alice")
+    repository.create_consultant(alice)
+    for index in range(5):
+        repository.create_consultation(
+            _consultation(consultant_id=alice.id, customer_name=f"客户{index}")
+        )
+
+    first = repository.list_consultations(alice.id, limit=2, offset=0)
+    second = repository.list_consultations(alice.id, limit=2, offset=2)
+
+    assert len(first) == 2
+    assert len(second) == 2
+    assert {r["id"] for r in first}.isdisjoint({r["id"] for r in second})
+    assert repository.count_consultations(alice.id) == 5
+
+
+def test_list_consultations_filters_by_status(repository):
+    alice = _consultant("alice")
+    repository.create_consultant(alice)
+    open_one = _consultation(consultant_id=alice.id, customer_name="进行中")
+    done_one = _consultation(consultant_id=alice.id, customer_name="已完成")
+    repository.create_consultation(open_one)
+    repository.create_consultation(done_one)
+    repository.update_consultation_status(done_one.id, "CLOSED")
+
+    rows = repository.list_consultations(alice.id, status="CLOSED")
+
+    assert [r["customer_name"] for r in rows] == ["已完成"]
+    assert repository.count_consultations(alice.id, status="CLOSED") == 1

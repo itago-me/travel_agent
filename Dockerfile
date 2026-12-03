@@ -2,6 +2,25 @@
 #
 # travel-agent 应用镜像
 
+# ---------------------------------------------------------------------------
+# 前端构建阶段。产物只有 dist/，Node 不会进最终镜像。
+#
+# 为什么在镜像里构建、而不是要求先在宿主机 npm run build：web/dist 被
+# .gitignore 忽略，干净 clone 里根本没有它，`docker build` 会直接失败。
+# 多阶段构建让"clone → compose build"这一条路成立。
+# ---------------------------------------------------------------------------
+FROM node:22-slim AS web
+
+WORKDIR /web
+
+# 先只拷清单：依赖没变时这一层能命中缓存，改业务代码不必重装 node_modules
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+
+COPY web/ ./
+RUN npm run build
+
+
 FROM python:3.12-slim
 
 # PYTHONUNBUFFERED：不加的话 stdout 是块缓冲，docker logs 看不到实时日志
@@ -27,6 +46,10 @@ RUN pip install --no-deps .
 # 只装包不带这些，容器里就没有 alembic.ini 和 versions/，迁移无从谈起。
 COPY alembic.ini ./
 COPY migrations ./migrations
+
+# 前端产物。目录结构与默认查找路径一致(_resolve_web_dir 找 ./web/dist),
+# 所以不需要额外设置 TRAVEL_AGENT_WEB_DIR。
+COPY --from=web /web/dist ./web/dist
 
 
 RUN mkdir -p /app/data \

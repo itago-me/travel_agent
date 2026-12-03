@@ -15,7 +15,10 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 import travel_agent.agent as agent_module
 import travel_agent.service as service_module
+from conftest import login
 from travel_agent.application import create_consultation_service
+from travel_agent.auth import hash_password
+from travel_agent.domain import Consultant
 from travel_agent.service import _stream_events
 
 
@@ -215,7 +218,19 @@ def test_sse_endpoint_emits_well_formed_frames(streaming_service, monkeypatch):
     monkeypatch.setattr(
         "travel_agent.api.create_consultation_service", lambda _path: service
     )
-    client = TestClient(create_app("ignored.db"))
+    # 服务端已经用 consultant_id="c1" 建了会话，所以登录成 c1 才能看到它。
+    password = "consultant-pass"
+    service.repository.create_consultant(
+        Consultant(
+            id="c1",
+            username="consultant-c1",
+            password_hash=hash_password(password),
+            display_name="顾问 C1",
+            role="CONSULTANT",
+        )
+    )
+    client = TestClient(create_app("ignored.db"), base_url="https://testserver")
+    login(client, username="consultant-c1", password=password)
 
     response = client.post(
         f"/consultations/{consultation.id}/chat/stream",

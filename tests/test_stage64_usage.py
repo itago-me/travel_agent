@@ -172,11 +172,15 @@ def test_usage_for_unknown_consultation_raises(service):
 def test_usage_endpoint_shape(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
 
+    from conftest import login, seed_account
     from travel_agent.api import create_app
 
     for provider in ("HOTEL", "TRANSPORT", "ATTRACTION"):
         monkeypatch.setenv(f"TRAVEL_AGENT_{provider}_PROVIDER", "sqlite")
-    client = TestClient(create_app(tmp_path / "api_usage.db"))
+    database = tmp_path / "api_usage.db"
+    seed_account(database)
+    client = TestClient(create_app(database), base_url="https://testserver")
+    login(client)
     created = client.post(
         "/consultations",
         json={"consultant_id": "c1", "customer_name": "张三", "message": "去杭州"},
@@ -191,10 +195,14 @@ def test_usage_endpoint_shape(tmp_path, monkeypatch):
 def test_usage_endpoint_returns_404_for_unknown(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
 
+    from conftest import login, seed_account
     from travel_agent.api import create_app
 
     for provider in ("HOTEL", "TRANSPORT", "ATTRACTION"):
         monkeypatch.setenv(f"TRAVEL_AGENT_{provider}_PROVIDER", "sqlite")
-    client = TestClient(create_app(tmp_path / "api_usage2.db"))
+    database = tmp_path / "api_usage2.db"
+    seed_account(database)
+    client = TestClient(create_app(database), base_url="https://testserver")
+    login(client)
 
     assert client.get("/consultations/nope/usage").status_code == 404
